@@ -882,6 +882,12 @@ def cmd_connect(args: argparse.Namespace) -> int:
             native_extra_args.extend(["--quality", args.quality])
         if args.frame_gen:
             native_extra_args.extend(["--frame-gen", args.frame_gen])
+        if args.no_magic_typing:
+            native_extra_args.append("--no-magic-typing")
+        if args.helper_port is not None:
+            native_extra_args.extend(["--helper-port", str(args.helper_port)])
+        if args.no_helper:
+            native_extra_args.append("--no-helper")
         if args.viewer_arg:
             native_extra_args.extend(args.viewer_arg)
         launch_mac_mirror_viewer(
@@ -1098,6 +1104,22 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("off", "flow", "neural"),
         default=None,
         help="Frame generation mode for mac-mirror-viewer.exe.",
+    )
+    parser.add_argument(
+        "--no-magic-typing",
+        action="store_true",
+        help="Disable seamless in-place Magic Text Overlay in mac-mirror-viewer.exe.",
+    )
+    parser.add_argument(
+        "--helper-port",
+        type=int,
+        default=None,
+        help="Mac Accessibility helper TCP port for mac-mirror-viewer.exe (default: 5901).",
+    )
+    parser.add_argument(
+        "--no-helper",
+        action="store_true",
+        help="Disable Mac Accessibility helper connection (client-only fallback detection).",
     )
     parser.add_argument(
         "--viewer-arg",

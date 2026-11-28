@@ -17,6 +17,7 @@ set(TEST_SOURCES
     "${RFB_CORE_DIR}/rfb_decoder.cpp"
     "${RFB_CORE_DIR}/rfb_session.cpp"
     "${RFB_CORE_DIR}/rfb_transport.cpp"
+    "${RFB_CORE_DIR}/text_helper_client.cpp"
     "${WIN_UI_DIR}/cli_options.cpp"
 )
 if(EXISTS "${WIN_UI_DIR}/d3d_frame_interpolator.cpp")

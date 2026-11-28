@@ -19,13 +19,16 @@ Mirror your Mac onto any locked-down or shared Windows PC (lab, campus, office, 
   - **CopyRect Priority**: preserves server-side scroll/move blits before ZRLE/Zlib/Raw fallbacks.
   - **FBUR Stall Recovery Watchdog**: automatically detects and recovers stalled frame update requests over jittery DERP relays.
   - **Adaptive / Sharp / Turbo Quality Modes**: dynamically adjusts pixel format (16-bit RGB565 vs 32-bit TrueColor) and encoding mix for responsiveness.
-- **Built-in D3D11 SM4.0 Hybrid Frame Generation**
+- **Built-in D3D11 SM4.0 Hybrid Frame Generation + Rigid 2D Text Scroll Smoothing**
   Runs entirely on the Windows GPU (with WARP fallback) using embedded HLSL shaders:
   - **Multi-Scale Optical Flow (`1/8 → 1/4 → 1/2`)** for fast, dense motion estimation.
   - **3-Layer RGB-Residual CNN (`8 → 16 → 16 → 7`)** with pre-trained weights (`neural_flow_weights.h`) for occlusion-aware motion synthesis.
   - **Zero-Lag Ping-Pong & CNN Caching**: eliminates redundant shader dispatches when source frames repeat.
+  - **Anti-Motion-Sickness Rigid 2D Scroll Interpolation**: takes priority over optical-flow/CNN warping during text/code scrolling (up to ±520px Retina vertical & horizontal), automatically trims stationary sticky headers/sidebars, composites `prev` + `curr` edges with zero duplicated lines, and uses interval-matched critically-damped velocity-preserving glide across wheel, touchpad, scrollbar drag, and navigation keys.
 - **AirPods-ANC-Inspired Phase-Bucket Periodic Animation Learner**
   Detects repeating UI/media loops (spinners, loading bars, animated backgrounds, GIFs, looping video) up to **12 seconds** across **128 phase buckets** (capped at **64 MB RGB565**) and plays them locally at native monitor refresh rate even while the network stalls.
+- **Seamless In-Place Magic Text Overlay (0ms Local Predictive Typing)**
+  Detects active text fields via a hybrid **macOS Accessibility helper (`mac-mirror-helper`) + automatic client-side fallback** (RFB I-beam cursor + blinking caret pixel detector), samples the exact pre-typing input background/text colors and mid-sentence right-side pixels, and renders English + full Korean 2-bulsik (두벌식) typing locally at **0ms** while a **FIFO paced keystroke queue** eliminates out-of-order `BackSpace` drops on `screensharingd` and locally cancels unsent typos before they hit the wire. Automatically suppresses itself in password / `AXSecureTextField` / `IsSecureEventInputEnabled` prompts.
 - **Native macOS UX on Windows**
   - **0ms Local Vector macOS Cursor**: Direct2D retina-sharp pointer rendered at full local frame rate with configurable scale (`1.0x–4.0x`).
   - **Bidirectional UTF-8 Clipboard Sync**: seamless copy/paste between Windows and macOS (`ClientCutText` / `ServerCutText`).
@@ -82,6 +85,12 @@ Download `install.ps1` locally to pass parameters:
 2. **Install & Sign In to Tailscale on macOS**:
    Install Tailscale (App Store, Homebrew, or standalone CLI) and sign in to the same tailnet — or share your Mac node via Tailscale Node Sharing.
 3. On Windows, run `mac-mirror`. It automatically finds your online `macOS` peer in `tailscale status --json` and connects to port `5900` over Tailscale's local SOCKS5 proxy.
+4. *(Optional — Recommended for pixel-exact Magic Typing & automatic password-field / Korean-English sync)* Build & run `mac-mirror-helper` on your Mac:
+   ```bash
+   swiftc -O mac_mirror_helper/mac_mirror_helper.swift -o mac_mirror_helper/mac-mirror-helper
+   ./mac_mirror_helper/mac-mirror-helper --prompt-permission
+   ```
+   Grant Accessibility permission once when prompted. The helper listens on TCP port `5901` (Tailscale/LAN/localhost only) and transmits **only** cursor/box geometry, font metadata, secure-field status, and `"ko"`/`"en"` language — never typed text or passwords. If the helper is not running, the viewer automatically falls back to client-side I-beam + blinking caret detection.
 
 ---
 
@@ -118,6 +127,7 @@ If launched without `--host`, the viewer opens its Login Modal with the target h
 | Shortcut | Action |
 | :--- | :--- |
 | `Ctrl + Alt + G` | Cycle Frame Generation mode (`Neural → Flow → Off`) |
+| `Ctrl + Alt + T` | Toggle seamless Magic Text Overlay (`Magic+` / `Magic` / `Magic:Off`) |
 | `Ctrl + Alt + Space` | Toggle floating HUD bar |
 | `Ctrl + Alt + K` | Toggle `Ctrl ↔ Cmd` key swap |
 | `Ctrl + Alt + F` | Toggle borderless fullscreen / windowed mode |

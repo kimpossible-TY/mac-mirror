@@ -2,8 +2,10 @@
 
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
+#include "magic_text_overlay.h"
 #include "rfb_session.h"
 
 #ifdef _WIN32
@@ -122,6 +124,61 @@ public:
         return mods.win && !mods.ctrl && !mods.alt;
     }
 
+    static bool IsModifierOnlyKey(uint32_t vk) noexcept {
+        return vk == win_vk::kShift || vk == win_vk::kLShift || vk == win_vk::kRShift ||
+               vk == win_vk::kControl || vk == win_vk::kLControl || vk == win_vk::kRControl ||
+               vk == win_vk::kMenu || vk == win_vk::kLMenu || vk == win_vk::kRMenu ||
+               vk == win_vk::kLWin || vk == win_vk::kRWin || vk == win_vk::kCapital;
+    }
+
+    static bool IsPlainBackspace(uint32_t vk, const KeyModifierState& mods) noexcept {
+        return vk == win_vk::kBack && !mods.ctrl && !mods.alt && !mods.win;
+    }
+
+    bool IsLanguageToggleDown(uint32_t vk, bool is_repeat, const KeyModifierState& mods) const noexcept {
+        if (is_repeat) return false;
+        if (vk == win_vk::kHangul && !mods.shift && !mods.ctrl && !mods.alt && !mods.win) {
+            return true;
+        }
+        // macOS Control+Space shortcut (Win+Space when swap_ctrl_cmd is on, Ctrl+Space when off)
+        if (vk == win_vk::kSpace && !mods.shift && !mods.alt) {
+            return swap_ctrl_cmd_ ? (mods.win && !mods.ctrl) : (mods.ctrl && !mods.win);
+        }
+        return false;
+    }
+
+    bool TryResolvePrintableTap(uint32_t vk,
+                                bool extended,
+                                bool is_right_shift,
+                                const KeyModifierState& mods,
+                                uint32_t unicode_ascii,
+                                uint32_t* out_keysym,
+                                char* out_ascii) const noexcept {
+        if (mods.ctrl || mods.alt || mods.win) return false;
+        if (IsModifierOnlyKey(vk) || vk == win_vk::kHangul || vk == win_vk::kHanja ||
+            vk == win_vk::kBack || vk == win_vk::kTab || vk == win_vk::kReturn ||
+            vk == win_vk::kEscape || vk == win_vk::kDelete || vk == win_vk::kInsert) {
+            return false;
+        }
+        const uint32_t sym = ResolveKeysym(vk, extended, is_right_shift, mods, unicode_ascii);
+        if (sym >= 0x20u && sym <= 0x7Eu) {
+            if (out_keysym) *out_keysym = sym;
+            if (out_ascii) *out_ascii = static_cast<char>(sym);
+            return true;
+        }
+        return false;
+    }
+
+    void MarkScanConsumedAsTap(uint32_t scancode, bool extended) {
+        right_alt_tap_candidate_ = false;
+        const uint16_t scan_id = MakeScanId(scancode, extended);
+        if (scan_id != 0) {
+            ordered_tap_scans_.insert(scan_id);
+        }
+    }
+
+    bool last_key_up_toggled_lang() const noexcept { return last_key_up_toggled_lang_; }
+
     std::vector<KeyEventStep> ProcessKeyDown(uint32_t vk,
                                              uint32_t scancode,
                                              bool extended,
@@ -187,11 +244,15 @@ public:
                                            uint32_t unicode_ascii,
                                            uint64_t now_ms) {
         std::vector<KeyEventStep> out;
+        last_key_up_toggled_lang_ = false;
         if (vk == win_vk::kHangul || vk == win_vk::kHanja) {
             return out;
         }
 
         const uint16_t scan_id = MakeScanId(scancode, extended);
+        if (scan_id != 0 && ordered_tap_scans_.erase(scan_id) > 0) {
+            return out;
+        }
         uint32_t sym = 0;
         auto it = active_by_scan_.find(scan_id);
         if (it != active_by_scan_.end()) {
@@ -208,7 +269,11 @@ public:
         if (IsRightAltKey(vk, extended) && right_alt_tap_candidate_) {
             right_alt_tap_candidate_ = false;
             if (now_ms >= right_alt_down_ms_ && (now_ms - right_alt_down_ms_) <= kRightAltTapMaxMs) {
+                const size_t before = out.size();
                 EmitInputSourceToggle(&out, now_ms);
+                if (out.size() > before) {
+                    last_key_up_toggled_lang_ = true;
+                }
             }
         }
         return out;
@@ -216,6 +281,8 @@ public:
 
     std::vector<KeyEventStep> ReleaseAllEvents() {
         right_alt_tap_candidate_ = false;
+        last_key_up_toggled_lang_ = false;
+        ordered_tap_scans_.clear();
         std::vector<KeyEventStep> out;
         out.reserve(active_by_scan_.size());
         for (const auto& kv : active_by_scan_) {
@@ -387,7 +454,9 @@ private:
     uint64_t right_alt_down_ms_ = 0;
     bool has_last_lang_toggle_ = false;
     uint64_t last_lang_toggle_ms_ = 0;
+    bool last_key_up_toggled_lang_ = false;
     std::unordered_map<uint16_t, uint32_t> active_by_scan_;
+    std::unordered_set<uint16_t> ordered_tap_scans_;
 };
 
 #ifdef _WIN32
@@ -403,7 +472,21 @@ public:
     }
 
     void HandleKeyDown(RfbSession* session, WPARAM vk_param, LPARAM lparam, uint64_t now_ms) {
-        if (!session) return;
+        (void)HandleKeyDownWithMagic(session, nullptr, nullptr, 0, 0, 0, vk_param, lparam, now_ms);
+    }
+
+    // Dispatches WM_KEYDOWN through MagicTextOverlay + ordered FIFO key queue.
+    // Returns true if the local Magic Text Overlay visual state changed.
+    bool HandleKeyDownWithMagic(RfbSession* session,
+                                MagicTextOverlayEngine* magic,
+                                const uint8_t* clean_fb,
+                                uint32_t fb_w,
+                                uint32_t fb_h,
+                                uint32_t fb_stride,
+                                WPARAM vk_param,
+                                LPARAM lparam,
+                                uint64_t now_ms) {
+        if (!session) return false;
         const uint32_t vk = static_cast<uint32_t>(vk_param);
         const uint32_t scancode = (static_cast<uint32_t>(lparam) >> 16) & 0xFFu;
         const bool extended = (lparam & (1LL << 24)) != 0;
@@ -413,14 +496,64 @@ public:
         const KeyModifierState mods = QueryModifiers();
         const uint32_t ascii = ResolveUnicodeAscii(vk, scancode, mods);
 
+        bool overlay_dirty = false;
+
+        if (magic && engine_.IsLanguageToggleDown(vk, is_repeat, mods)) {
+            magic->ToggleLanguageLocal();
+            overlay_dirty = magic->active();
+        }
+
+        // Bare BackSpace: attempt instant local cancellation of unsent typo; otherwise send
+        // as an ordered atomic tap with anti-reorder pacing guard.
+        if (KeyMapEngine::IsPlainBackspace(vk, mods)) {
+            if (magic && magic->active()) {
+                MagicBackspaceDecision bs = magic->OnBackspace(now_ms);
+                overlay_dirty = true;
+                if (bs.try_cancel_group && session->TryCancelPendingKeyInGroup(bs.cancel_group_id)) {
+                    engine_.MarkScanConsumedAsTap(scancode, extended);
+                    return true;
+                }
+            }
+            session->EnqueueKeyTap(rfb_keysym::kBackSpace, 0, false, 0);
+            engine_.MarkScanConsumedAsTap(scancode, extended);
+            return overlay_dirty;
+        }
+
+        // Printable ASCII (English or Korean 2-bulsik jamo) without Ctrl/Alt/Win modifiers
+        if (magic && magic->enabled()) {
+            uint32_t sym = 0;
+            char ch = 0;
+            if (engine_.TryResolvePrintableTap(vk, extended, is_right_shift, mods, ascii, &sym, &ch)) {
+                MagicKeyDecision dec = magic->OnPrintableChar(ch, now_ms, clean_fb, fb_w, fb_h, fb_stride);
+                if (dec.use_ordered_tap) {
+                    session->EnqueueKeyTap(sym, dec.group_id, dec.cancellable, dec.hold_ms);
+                    engine_.MarkScanConsumedAsTap(scancode, extended);
+                    return true;
+                }
+            }
+        }
+
+        // Non-modifier control/navigation/shortcut key dismisses the overlay and flushes FIFO queue.
+        if (magic && magic->active() && !KeyMapEngine::IsModifierOnlyKey(vk) &&
+            !engine_.IsLanguageToggleDown(vk, is_repeat, mods)) {
+            magic->OnBarrier(now_ms);
+            session->FlushPendingKeys();
+            overlay_dirty = true;
+        }
+
         auto steps = engine_.ProcessKeyDown(
             vk, scancode, extended, is_repeat, is_right_shift, mods, ascii, now_ms);
         for (const auto& step : steps) {
             session->SendKeyEvent(step.keysym, step.down);
         }
+        return overlay_dirty;
     }
 
-    void HandleKeyUp(RfbSession* session, WPARAM vk_param, LPARAM lparam, uint64_t now_ms) {
+    void HandleKeyUp(RfbSession* session,
+                     WPARAM vk_param,
+                     LPARAM lparam,
+                     uint64_t now_ms,
+                     MagicTextOverlayEngine* magic = nullptr) {
         if (!session) return;
         const uint32_t vk = static_cast<uint32_t>(vk_param);
         const uint32_t scancode = (static_cast<uint32_t>(lparam) >> 16) & 0xFFu;
@@ -433,6 +566,9 @@ public:
         auto steps = engine_.ProcessKeyUp(vk, scancode, extended, is_right_shift, mods, ascii, now_ms);
         for (const auto& step : steps) {
             session->SendKeyEvent(step.keysym, step.down);
+        }
+        if (magic && engine_.last_key_up_toggled_lang()) {
+            magic->ToggleLanguageLocal();
         }
     }
 

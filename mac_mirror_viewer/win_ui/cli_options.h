@@ -23,12 +23,15 @@ struct UiPrefs {
     FrameGenMode frame_gen_mode = FrameGenMode::Neural;
     bool fullscreen = true;
     bool swap_ctrl_cmd = true;
+    bool magic_typing = true;
 };
 
 struct AppOptions {
     std::string host;
     uint16_t port = 5900;
     std::string socks5_proxy;  // e.g. "127.0.0.1:1055"
+    uint16_t helper_port = 5901;
+    bool helper_enabled = true;
     UiPrefs prefs;
 
     bool cursor_scale_set = false;
@@ -36,6 +39,7 @@ struct AppOptions {
     bool frame_gen_set = false;
     bool fullscreen_set = false;
     bool swap_ctrl_cmd_set = false;
+    bool magic_typing_set = false;
 
     // Automated test hooks (in-memory only, never persisted to disk).
     std::string auto_user;

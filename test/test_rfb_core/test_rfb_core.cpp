@@ -4,10 +4,14 @@
 #include "../../mac_mirror_viewer/core_client/rfb_adaptive.h"
 #include "../../mac_mirror_viewer/core_client/rfb_crypto.h"
 #include "../../mac_mirror_viewer/core_client/rfb_decoder.h"
+#include "../../mac_mirror_viewer/core_client/rfb_key_queue.h"
 #include "../../mac_mirror_viewer/core_client/rfb_transport.h"
+#include "../../mac_mirror_viewer/core_client/text_helper_client.h"
 #include "../../mac_mirror_viewer/win_ui/cli_options.h"
 #include "../../mac_mirror_viewer/win_ui/clipboard_text.h"
 #include "../../mac_mirror_viewer/win_ui/keymap_win32.h"
+#include "../../mac_mirror_viewer/win_ui/korean_ime_2bulsik.h"
+#include "../../mac_mirror_viewer/win_ui/magic_text_overlay.h"
 #include "../../mac_mirror_viewer/win_ui/scroll_smoother.h"
 
 #if __has_include("../../mac_mirror_viewer/win_ui/d3d_frame_interpolator.h")
@@ -1283,12 +1287,116 @@ void TestScrollMotionInterpolator() {
     CHECK_TRUE(interp.OnFrameUpdated(1132, curr_fb.data(), next_fb.data(), kW, kH, kStride, full_region));
     CHECK_TRUE(interp.state().offset_y > 60.0f && interp.state().offset_y < 70.0f);
 
-    // Eventually settles to 0
-    for (uint64_t t = 1150; t <= 1600; t += 25) {
+    // Eventually settles to 0 with zero overshoot
+    for (uint64_t t = 1150; t <= 1800; t += 25) {
         interp.Advance(t);
+        CHECK_TRUE(interp.state().offset_y >= 0.0f);
     }
     CHECK_TRUE(!interp.IsAnimating());
     CHECK_EQ(static_cast<int>(interp.state().offset_y), 0);
+
+    // 4. Large Retina vertical scroll (+340px > old 280px cap)
+    {
+        constexpr uint32_t kRW = 400;
+        constexpr uint32_t kRH = 900;
+        constexpr uint32_t kRStride = kRW * 4u;
+        auto make_tall = [&](int shift) {
+            std::vector<uint8_t> b(static_cast<size_t>(kRH) * kRStride, 0xFFu);
+            for (uint32_t y = 0; y < kRH; ++y) {
+                const uint32_t line_idx = static_cast<uint32_t>((static_cast<int>(y) + shift + 20000) / 18);
+                const uint32_t in_line = static_cast<uint32_t>((static_cast<int>(y) + shift + 20000) % 18);
+                const uint32_t h = line_idx * 2654435761u;
+                for (uint32_t x = 0; x < kRW; ++x) {
+                    uint8_t v = 22u;
+                    if (in_line >= 3 && in_line <= 13 && ((h >> ((x / 8u) % 24u)) & 1u)) {
+                        v = static_cast<uint8_t>(170u + ((h >> 24) & 0x3Fu));
+                    }
+                    const size_t off = static_cast<size_t>(y) * kRStride + static_cast<size_t>(x) * 4u;
+                    b[off + 0] = v;
+                    b[off + 1] = v;
+                    b[off + 2] = v;
+                }
+            }
+            return b;
+        };
+        auto tall_prev = make_tall(0);
+        auto tall_curr = make_tall(340);
+        CHECK_EQ(ScrollMotionInterpolator::DetectVerticalTranslation(
+                     tall_prev.data(), tall_curr.data(), kRW, kRH, kRStride, ScrollRegion{0, 0, kRW, kRH}),
+                 340);
+    }
+
+    // 5. Horizontal scroll detection + NotifyHorizontalWheel + dual-frame metadata
+    {
+        auto fill_horiz = [&](int x_shift) {
+            std::vector<uint8_t> b(static_cast<size_t>(kH) * kStride, 0xFFu);
+            for (uint32_t y = 0; y < kH; ++y) {
+                for (uint32_t x = 0; x < kW; ++x) {
+                    const uint32_t col_idx = static_cast<uint32_t>((static_cast<int>(x) + x_shift + 10000) / 12);
+                    const uint32_t in_col = static_cast<uint32_t>((static_cast<int>(x) + x_shift + 10000) % 12);
+                    const uint32_t h = col_idx * 2246822519u;
+                    uint8_t v = 28u;
+                    if (in_col >= 2 && in_col <= 9 && ((h >> ((y / 8u) % 24u)) & 1u)) {
+                        v = static_cast<uint8_t>(165u + ((h >> 24) & 0x3Fu));
+                    }
+                    const size_t off = static_cast<size_t>(y) * kStride + static_cast<size_t>(x) * 4u;
+                    b[off + 0] = v;
+                    b[off + 1] = v;
+                    b[off + 2] = v;
+                }
+            }
+            return b;
+        };
+        auto h_prev = fill_horiz(0);
+        auto h_right = fill_horiz(52);
+        auto h_left = fill_horiz(-44);
+        CHECK_EQ(ScrollMotionInterpolator::DetectHorizontalTranslation(
+                     h_prev.data(), h_right.data(), kW, kH, kStride, full_region),
+                 52);
+        CHECK_EQ(ScrollMotionInterpolator::DetectHorizontalTranslation(
+                     h_prev.data(), h_left.data(), kW, kH, kStride, full_region),
+                 -44);
+
+        ScrollMotionInterpolator h_interp;
+        h_interp.NotifyHorizontalWheel(2000, 1);
+        CHECK_TRUE(h_interp.OnFrameUpdated(2040, h_prev.data(), h_right.data(), kW, kH, kStride, full_region));
+        CHECK_TRUE(h_interp.state().has_prev_composite);
+        CHECK_EQ(h_interp.state().last_dx, 52);
+        CHECK_TRUE(h_interp.state().offset_x > 51.0f && h_interp.state().offset_x < 53.0f);
+    }
+
+    // 6. Stationary sticky header (40px) & left sidebar (48px) trimming
+    {
+        std::vector<uint8_t> chrome_prev = prev_fb;
+        std::vector<uint8_t> chrome_curr = curr_fb;
+        auto paint_fixed_chrome = [&](std::vector<uint8_t>* buf) {
+            // Fixed top header bar (y in [0..39]) with distinct bright gradient
+            for (uint32_t y = 0; y < 40u; ++y) {
+                for (uint32_t x = 0; x < kW; ++x) {
+                    const size_t off = static_cast<size_t>(y) * kStride + static_cast<size_t>(x) * 4u;
+                    (*buf)[off + 0] = 220u;
+                    (*buf)[off + 1] = 215u;
+                    (*buf)[off + 2] = 210u;
+                }
+            }
+            // Fixed left sidebar (x in [0..47])
+            for (uint32_t y = 0; y < kH; ++y) {
+                for (uint32_t x = 0; x < 48u; ++x) {
+                    const size_t off = static_cast<size_t>(y) * kStride + static_cast<size_t>(x) * 4u;
+                    (*buf)[off + 0] = 180u;
+                    (*buf)[off + 1] = 180u;
+                    (*buf)[off + 2] = 185u;
+                }
+            }
+        };
+        paint_fixed_chrome(&chrome_prev);
+        paint_fixed_chrome(&chrome_curr);
+
+        ScrollRegion refined = ScrollMotionInterpolator::RefineScrollRegion(
+            chrome_prev.data(), chrome_curr.data(), kW, kH, kStride, full_region, 0, 48);
+        CHECK_TRUE(refined.y >= 34u && refined.y <= 44u);
+        CHECK_TRUE(refined.x >= 42u && refined.x <= 52u);
+    }
 }
 
 // ============================================================================
@@ -1899,6 +2007,352 @@ void TestPeriodicAnimLearner() {
 }
 #endif
 
+// ============================================================================
+// 10. Korean 2-Bulsik Automaton, Ordered Key Queue, Helper & Magic Text Overlay
+// ============================================================================
+void TestMagicTypingOverlayAndKeyQueue() {
+    // 1. Korean 2-bulsik automaton + English buffer
+    {
+        LocalTypingBuffer buf;
+        CHECK_TRUE(buf.language() == InputLanguage::English);
+        auto r1 = buf.ProcessAsciiChar('h');
+        auto r2 = buf.ProcessAsciiChar('i');
+        CHECK_TRUE(r1.handled && r1.cancellable);
+        CHECK_TRUE(r2.handled && r2.cancellable);
+        CHECK_TRUE(buf.FullTextUtf16() == u"hi");
+
+        auto bs1 = buf.ProcessBackspace();
+        CHECK_TRUE(bs1.kind == LocalEchoBackspaceResult::Kind::DeletedCommittedUnit);
+        CHECK_TRUE(bs1.allow_local_cancel);
+        CHECK_EQ(bs1.group_id, r2.group_id);
+        CHECK_TRUE(buf.FullTextUtf16() == u"h");
+
+        // Switch to Korean 2-bulsik: "한글" = g k s r m f
+        buf.Clear();
+        buf.SetLanguage(InputLanguage::Korean);
+        auto g_res = buf.ProcessAsciiChar('g');  // ㅎ
+        auto k_res = buf.ProcessAsciiChar('k');  // 하
+        auto s_res = buf.ProcessAsciiChar('s');  // 한
+        CHECK_TRUE(g_res.cancellable && k_res.cancellable && s_res.cancellable);
+        CHECK_EQ(g_res.group_id, k_res.group_id);
+        CHECK_EQ(k_res.group_id, s_res.group_id);
+        CHECK_TRUE(buf.CommittedTextUtf16().empty());
+        CHECK_TRUE(buf.ComposingTextUtf16() == std::u16string(1, static_cast<char16_t>(0xD55C)));  // 한
+
+        // Jamo-level BackSpace inside composing syllable: 한 -> 하 -> ㅎ -> empty
+        auto kbs1 = buf.ProcessBackspace();
+        CHECK_TRUE(kbs1.kind == LocalEchoBackspaceResult::Kind::DeletedComposingJamo);
+        CHECK_TRUE(kbs1.allow_local_cancel);
+        CHECK_TRUE(buf.ComposingTextUtf16() == std::u16string(1, static_cast<char16_t>(0xD558)));  // 하
+        auto kbs2 = buf.ProcessBackspace();
+        CHECK_TRUE(kbs2.allow_local_cancel);
+        CHECK_TRUE(buf.ComposingTextUtf16() == std::u16string(1, static_cast<char16_t>(0x314E)));  // ㅎ
+        auto kbs3 = buf.ProcessBackspace();
+        CHECK_TRUE(kbs3.allow_local_cancel);
+        CHECK_TRUE(buf.Empty());
+
+        // Type "한글": 'r' commits "한" so 'r' itself is non-cancellable to keep macOS IME in sync
+        buf.ProcessAsciiChar('g');
+        buf.ProcessAsciiChar('k');
+        buf.ProcessAsciiChar('s');
+        auto r_commit = buf.ProcessAsciiChar('r');
+        CHECK_TRUE(!r_commit.cancellable);
+        auto m_res = buf.ProcessAsciiChar('m');
+        auto f_res = buf.ProcessAsciiChar('f');
+        CHECK_TRUE(m_res.cancellable && f_res.cancellable);
+        CHECK_TRUE(buf.CommittedTextUtf16() == std::u16string(1, static_cast<char16_t>(0xD55C)));  // 한
+        CHECK_TRUE(buf.ComposingTextUtf16() == std::u16string(1, static_cast<char16_t>(0xAE00)));  // 글
+
+        // Compound vowel (과 = r h k) + BackSpace -> 고
+        buf.Clear();
+        buf.ProcessAsciiChar('r');
+        buf.ProcessAsciiChar('h');
+        buf.ProcessAsciiChar('k');
+        CHECK_TRUE(buf.ComposingTextUtf16() == std::u16string(1, static_cast<char16_t>(0xACFC)));  // 과
+        buf.ProcessBackspace();
+        CHECK_TRUE(buf.ComposingTextUtf16() == std::u16string(1, static_cast<char16_t>(0xACE0)));  // 고
+
+        // Compound final (닭 = e k f r) + syllable split 연음 (+ k -> 달가) + BackSpace -> 달ㄱ
+        buf.Clear();
+        buf.ProcessAsciiChar('e');
+        buf.ProcessAsciiChar('k');
+        buf.ProcessAsciiChar('f');
+        buf.ProcessAsciiChar('r');
+        CHECK_TRUE(buf.ComposingTextUtf16() == std::u16string(1, static_cast<char16_t>(0xB2ED)));  // 닭
+        auto split_res = buf.ProcessAsciiChar('k');
+        CHECK_TRUE(!split_res.cancellable);
+        CHECK_TRUE(buf.CommittedTextUtf16() == std::u16string(1, static_cast<char16_t>(0xB2EC)));  // 달
+        CHECK_TRUE(buf.ComposingTextUtf16() == std::u16string(1, static_cast<char16_t>(0xAC00)));  // 가
+        auto split_bs = buf.ProcessBackspace();
+        CHECK_TRUE(!split_bs.allow_local_cancel);
+        CHECK_TRUE(buf.ComposingTextUtf16() == std::u16string(1, static_cast<char16_t>(0x3131)));  // ㄱ
+
+        // Shifted double consonant: Q n -> 뿌
+        buf.Clear();
+        buf.ProcessAsciiChar('Q');
+        buf.ProcessAsciiChar('n');
+        CHECK_TRUE(buf.ComposingTextUtf16() == std::u16string(1, static_cast<char16_t>(0xBFCC)));  // 뿌
+
+        // Beyond local buffer BackSpace
+        buf.Clear();
+        auto beyond = buf.ProcessBackspace();
+        CHECK_TRUE(beyond.kind == LocalEchoBackspaceResult::Kind::BeyondLocalBuffer);
+    }
+
+    // 2. Ordered FIFO key queue: pacing, BackSpace guard, local cancellation, barrier flush
+    {
+        RfbKeyQueue q;
+        const auto t0 = RfbKeyQueue::Clock::now();
+
+        // Enqueue 3 cancellable taps with 30ms hold; cancel the 3rd before it hits the wire!
+        q.EnqueueTap('a', 1, true, 30, t0);
+        q.EnqueueTap('b', 2, true, 30, t0);
+        q.EnqueueTap('c', 3, true, 30, t0);
+        CHECK_EQ(q.PendingCount(), 3u);
+        CHECK_TRUE(q.TryCancelTailInGroup(3));
+        CHECK_EQ(q.PendingCount(), 2u);
+        CHECK_EQ(q.CancelledCount(), 1u);
+        // Wrong group_id does not cancel
+        CHECK_TRUE(!q.TryCancelTailInGroup(1));
+
+        std::vector<KeyWireEvent> out;
+        RfbKeyQueue::TimePoint wake{};
+        // Not due yet at t0 + 10ms because of 30ms hold
+        CHECK_TRUE(!q.PopDue(t0 + std::chrono::milliseconds(10), &out, &wake));
+        // Due at t0 + 30ms -> pops 'a' (down + up)
+        CHECK_TRUE(q.PopDue(t0 + std::chrono::milliseconds(30), &out, &wake));
+        CHECK_EQ(out.size(), 2u);
+        CHECK_EQ(out[0].keysym, static_cast<uint32_t>('a'));
+        CHECK_TRUE(out[0].down && !out[1].down);
+
+        // 'b' must respect 10ms inter-tap spacing (not due at +35ms, due at +40ms)
+        CHECK_TRUE(!q.PopDue(t0 + std::chrono::milliseconds(35), &out, &wake));
+        CHECK_TRUE(q.PopDue(t0 + std::chrono::milliseconds(40), &out, &wake));
+        CHECK_EQ(out[0].keysym, static_cast<uint32_t>('b'));
+
+        // BackSpace enforces kBackspaceGuardMs (14ms) spacing so macOS never reorders it
+        q.EnqueueTap(rfb_keysym::kBackSpace, 0, false, 0, t0 + std::chrono::milliseconds(42));
+        CHECK_TRUE(!q.PopDue(t0 + std::chrono::milliseconds(50), &out, &wake));
+        CHECK_TRUE(q.PopDue(t0 + std::chrono::milliseconds(54), &out, &wake));
+        CHECK_EQ(out[0].keysym, rfb_keysym::kBackSpace);
+
+        // Raw barrier (Return) flushes prior held item and blocks cancelling past barrier
+        q.EnqueueTap('x', 10, true, 50, t0 + std::chrono::milliseconds(100));
+        q.EnqueueRaw(rfb_keysym::kReturn, true, t0 + std::chrono::milliseconds(102));
+        CHECK_TRUE(!q.TryCancelTailInGroup(10));
+        CHECK_TRUE(q.PopDue(t0 + std::chrono::milliseconds(102), &out, &wake));
+        CHECK_EQ(out[0].keysym, static_cast<uint32_t>('x'));
+    }
+
+    // 3. Helper NDJSON parser & I-beam / Blinking Caret / Framebuffer Style Sampler
+    {
+        RemoteTextContext parsed{};
+        const std::string line =
+            "{\"v\":1,\"editable\":true,\"secure\":false,\"multiline\":true,\"has_selection\":false,"
+            "\"role\":\"AXTextArea\",\"lang\":\"ko\",\"screen_w\":1512.0,\"screen_h\":982.0,\"scale\":2.00,"
+            "\"caret\":{\"x\":320.0,\"y\":240.0,\"w\":2.0,\"h\":18.0,\"valid\":true},"
+            "\"box\":{\"x\":100.0,\"y\":200.0,\"w\":600.0,\"h\":200.0,\"valid\":true},"
+            "\"font_size\":14.0,\"font_family\":\"JetBrains Mono\"}";
+        CHECK_TRUE(ParseRemoteTextContextJson(line, &parsed));
+        CHECK_TRUE(parsed.editable && !parsed.secure && parsed.multiline && !parsed.has_selection);
+        CHECK_TRUE(parsed.lang_known && parsed.is_korean);
+        CHECK_TRUE(parsed.caret_valid && std::fabs(parsed.caret_x - 320.0f) < 0.2f);
+        CHECK_TRUE(parsed.box_valid && std::fabs(parsed.box_w - 600.0f) < 0.2f);
+        CHECK_TRUE(FontFamilyLooksMonospace(parsed.font_family));
+
+        RemoteTextContext bad{};
+        CHECK_TRUE(!ParseRemoteTextContextJson("{invalid}", &bad));
+
+        // Synthetic I-beam cursor (9x19, centered hotspot (4,9), 2px stem, wider top/bottom serifs)
+        CursorState ibeam{};
+        ibeam.has_server_cursor = true;
+        ibeam.width = 9;
+        ibeam.height = 19;
+        ibeam.hotspot_x = 4;
+        ibeam.hotspot_y = 9;
+        ibeam.pixels_bgra.assign(9u * 19u * 4u, 0u);
+        auto set_cur_px = [&](int x, int y) {
+            size_t off = (static_cast<size_t>(y) * 9u + static_cast<size_t>(x)) * 4u;
+            ibeam.pixels_bgra[off + 3] = 255u;
+        };
+        for (int x = 1; x <= 7; ++x) {
+            set_cur_px(x, 0);
+            set_cur_px(x, 18);
+        }
+        for (int y = 1; y <= 17; ++y) {
+            set_cur_px(4, y);
+        }
+        CHECK_TRUE(ClassifyIBeamCursor(ibeam));
+
+        // Arrow cursor (top-left hotspot (0,0), wide body) -> NOT an I-beam
+        CursorState arrow{};
+        arrow.has_server_cursor = true;
+        arrow.width = 16;
+        arrow.height = 20;
+        arrow.hotspot_x = 0;
+        arrow.hotspot_y = 0;
+        arrow.pixels_bgra.assign(16u * 20u * 4u, 0u);
+        for (int y = 0; y < 14; ++y) {
+            for (int x = 0; x <= std::min(12, y); ++x) {
+                arrow.pixels_bgra[(static_cast<size_t>(y) * 16u + static_cast<size_t>(x)) * 4u + 3] = 255u;
+            }
+        }
+        CHECK_TRUE(!ClassifyIBeamCursor(arrow));
+
+        // Framebuffer style sampling & blinking caret detection on dark theme (#1E2028 bg, #E8EEF8 text)
+        constexpr uint32_t kW = 320;
+        constexpr uint32_t kH = 120;
+        constexpr uint32_t kStride = kW * 4u;
+        std::vector<uint8_t> fb_prev(kW * kH * 4u, 0u);
+        for (size_t i = 0; i < kW * kH; ++i) {
+            fb_prev[i * 4 + 0] = 0x28u;  // B
+            fb_prev[i * 4 + 1] = 0x20u;  // G
+            fb_prev[i * 4 + 2] = 0x1Eu;  // R
+            fb_prev[i * 4 + 3] = 0xFFu;
+        }
+        // Draw crisp bright text glyphs to the right of x=112 (simulating mid-sentence right tail!)
+        for (uint32_t y = 46; y < 58; ++y) {
+            for (uint32_t x = 114; x < 126; x += 3) {
+                size_t off = static_cast<size_t>(y) * kStride + static_cast<size_t>(x) * 4u;
+                fb_prev[off + 0] = 0xF8u;
+                fb_prev[off + 1] = 0xEEu;
+                fb_prev[off + 2] = 0xE8u;
+            }
+        }
+        // Container border at x=260
+        for (uint32_t y = 30; y < 80; ++y) {
+            for (uint32_t x = 260; x < 264; ++x) {
+                size_t off = static_cast<size_t>(y) * kStride + static_cast<size_t>(x) * 4u;
+                fb_prev[off + 0] = 0xAAu;
+                fb_prev[off + 1] = 0xAAu;
+                fb_prev[off + 2] = 0xAAu;
+            }
+        }
+        std::vector<uint8_t> fb_curr = fb_prev;
+        // Blinking 2x20 caret appears at x=100, y=42..61
+        for (uint32_t y = 42; y < 62; ++y) {
+            for (uint32_t x = 100; x <= 101; ++x) {
+                size_t off = static_cast<size_t>(y) * kStride + static_cast<size_t>(x) * 4u;
+                fb_curr[off + 0] = 0xFFu;
+                fb_curr[off + 1] = 0xFFu;
+                fb_curr[off + 2] = 0xFFu;
+            }
+        }
+
+        DetectedCaretRect caret = DetectBlinkingCaretInRoi(
+            fb_prev.data(), fb_curr.data(), kW, kH, kStride, 104.0f, 52.0f);
+        CHECK_TRUE(caret.valid);
+        CHECK_TRUE(caret.x >= 99.0f && caret.x <= 102.0f);
+        CHECK_TRUE(caret.h >= 18.0f && caret.h <= 22.0f);
+
+        SampledInputStyle style = SampleInputStyleFromFramebuffer(
+            fb_prev.data(), kW, kH, kStride, 100.0f, 42.0f, 20.0f, 0.0f);
+        CHECK_TRUE(std::abs(static_cast<int>(style.bg.r) - 0x1E) <= 8);
+        CHECK_TRUE(std::abs(static_cast<int>(style.bg.g) - 0x20) <= 8);
+        CHECK_TRUE(std::abs(static_cast<int>(style.bg.b) - 0x28) <= 8);
+        CHECK_TRUE(style.fg.r > 200 && style.fg.g > 200 && style.fg.b > 200);
+        CHECK_TRUE(style.box_right_fb >= 250.0f && style.box_right_fb <= 265.0f);
+        CHECK_TRUE(style.has_right_tail && style.tail_w > 10 && style.tail_h == 20);
+
+        // 4. MagicTextOverlayEngine security suppression + hybrid lifecycle + seamless handoff
+        MagicTextOverlayEngine engine;
+        RemoteTextContext sec_ctx = parsed;
+        sec_ctx.secure = true;
+        engine.UpdateHelperContext(sec_ctx, kW, kH, 1000u);
+        auto sec_dec = engine.OnPrintableChar('p', 1010u, fb_prev.data(), kW, kH, kStride);
+        CHECK_TRUE(!sec_dec.overlay_active && !engine.active());
+
+        // Normal editable helper context (Korean mode synced from Mac!)
+        RemoteTextContext edit_ctx = parsed;
+        edit_ctx.screen_w = static_cast<float>(kW);
+        edit_ctx.screen_h = static_cast<float>(kH);
+        edit_ctx.caret_x = 100.0f;
+        edit_ctx.caret_y = 42.0f;
+        edit_ctx.caret_h = 20.0f;
+        edit_ctx.box_x = 60.0f;
+        edit_ctx.box_w = 200.0f;
+        engine.UpdateHelperContext(edit_ctx, kW, kH, 1100u);
+        CHECK_TRUE(engine.language() == InputLanguage::Korean);
+
+        auto d1 = engine.OnPrintableChar('g', 1110u, fb_prev.data(), kW, kH, kStride);
+        auto d2 = engine.OnPrintableChar('k', 1120u, fb_prev.data(), kW, kH, kStride);
+        CHECK_TRUE(d1.overlay_active && d2.overlay_active && engine.active());
+        auto rs = engine.BuildRenderState(1125u);
+        CHECK_TRUE(rs.active && rs.composing_utf16 == std::u16string(1, static_cast<char16_t>(0xD558)));  // 하
+        CHECK_TRUE(rs.prefer_monospace);
+
+        // Stays solid while keys are pending
+        CHECK_TRUE(!engine.Tick(1500u, /*pending_keys=*/1u, /*queue_idle_ms=*/0u, 60.0, 10u));
+        CHECK_TRUE(engine.active());
+        // Queue drains at fb_gen=10, then new server frame arrives at fb_gen=11 after settle time -> fades out
+        engine.Tick(1510u, 0u, 10u, 60.0, 10u);
+        CHECK_TRUE(engine.Tick(1850u, 0u, 350u, 60.0, 11u));  // starts fade
+        CHECK_TRUE(engine.Tick(1960u, 0u, 460u, 60.0, 11u));  // completes dissolve handoff
+        CHECK_TRUE(!engine.active());
+    }
+
+    // 5. CLI & ui-prefs.json round-trip for magic_typing & helper flags
+    {
+        UiPrefs prefs{};
+        CHECK_TRUE(prefs.magic_typing);
+        prefs.magic_typing = false;
+        const std::string json = SerializeUiPrefsJson(prefs);
+        CHECK_TRUE(json.find("\"magic_typing\": false") != std::string::npos);
+        UiPrefs parsed{};
+        CHECK_TRUE(ParseUiPrefsJson(json, &parsed));
+        CHECK_TRUE(!parsed.magic_typing);
+
+        AppOptions opts{};
+        CHECK_TRUE(ParseCommandLineArgs({"--no-magic-typing", "--helper-port", "5911"}, &opts));
+        CHECK_TRUE(!opts.prefs.magic_typing && opts.magic_typing_set);
+        CHECK_EQ(opts.helper_port, 5911);
+        CHECK_TRUE(opts.helper_enabled);
+
+        AppOptions opts2{};
+        CHECK_TRUE(ParseCommandLineArgs({"--magic-typing", "--no-helper"}, &opts2));
+        CHECK_TRUE(opts2.prefs.magic_typing && opts2.magic_typing_set && !opts2.helper_enabled);
+    }
+
+#ifndef _WIN32
+    // 6. Live POSIX loopback socket test for TextHelperClient
+    {
+        uint16_t helper_port = 0;
+        int srv_fd = CreateLoopbackListener(&helper_port);
+        CHECK_TRUE(srv_fd >= 0 && helper_port > 0);
+        std::thread mock_helper([srv_fd]() {
+            int cfd = ::accept(srv_fd, nullptr, nullptr);
+            if (cfd >= 0) {
+                const std::string msg =
+                    "{\"v\":1,\"editable\":true,\"secure\":false,\"multiline\":false,\"has_selection\":false,"
+                    "\"role\":\"AXTextField\",\"lang\":\"ko\",\"screen_w\":1440.0,\"screen_h\":900.0,\"scale\":2.0,"
+                    "\"caret\":{\"x\":210.0,\"y\":120.0,\"w\":2.0,\"h\":16.0,\"valid\":true},"
+                    "\"box\":{\"x\":100.0,\"y\":110.0,\"w\":400.0,\"h\":36.0,\"valid\":true},"
+                    "\"font_size\":13.0,\"font_family\":\"SF Pro Text\"}\n";
+                SendAllPosix(cfd, msg.data(), msg.size());
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                ::close(cfd);
+            }
+        });
+
+        TextHelperClient client;
+        client.Start("127.0.0.1", helper_port, "");
+        RemoteTextContext snap{};
+        for (int i = 0; i < 60; ++i) {
+            snap = client.GetSnapshot();
+            if (snap.connected && snap.seq > 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        CHECK_TRUE(snap.connected);
+        CHECK_TRUE(snap.editable && !snap.secure);
+        CHECK_TRUE(snap.lang_known && snap.is_korean);
+        CHECK_TRUE(snap.caret_valid && std::fabs(snap.caret_x - 210.0f) < 0.2f);
+        client.Stop();
+        ::close(srv_fd);
+        mock_helper.join();
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -1927,6 +2381,9 @@ int main() {
     std::cout << "[test_rfb_core] Running Periodic Animation Learner (ANC Loop) tests...\n";
     TestPeriodicAnimLearner();
 #endif
+
+    std::cout << "[test_rfb_core] Running Magic Text Overlay, 2-Bulsik & Ordered Key Queue tests...\n";
+    TestMagicTypingOverlayAndKeyQueue();
 
 #ifndef _WIN32
     std::cout << "[test_rfb_core] Running end-to-end RFB 003.889 + SOCKS5 session test...\n";

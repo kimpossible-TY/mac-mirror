@@ -19,8 +19,10 @@
 #include "cli_options.h"
 #include "d3d_renderer.h"
 #include "keymap_win32.h"
+#include "magic_text_overlay.h"
 #include "rfb_session.h"
 #include "scroll_smoother.h"
+#include "../core_client/text_helper_client.h"
 
 namespace mac_mirror {
 
@@ -50,6 +52,7 @@ private:
     void SetCursorScaleFromSliderX(float client_x);
     void CycleQualityMode();
     void CycleFrameGenMode();
+    void ToggleMagicTyping();
     void ToggleSwapCtrlCmd();
     void PersistUiPrefs();
 
@@ -94,6 +97,12 @@ private:
     std::unique_ptr<RfbSession> session_;
     std::atomic<bool> frame_msg_queued_{false};
     uint64_t last_rendered_frame_gen_ = 0;
+    uint64_t last_observed_cursor_gen_ = 0;
+
+    // Seamless in-place Magic Text Overlay + optional Mac Accessibility helper client
+    TextHelperClient helper_client_;
+    MagicTextOverlayEngine magic_overlay_;
+    bool last_helper_connected_ = false;
 
     // Cross-thread session status / error synchronization
     std::mutex event_mutex_;

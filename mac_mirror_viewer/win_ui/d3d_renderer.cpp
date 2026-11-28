@@ -233,6 +233,8 @@ void D3DRenderer::Shutdown() {
     SafeRelease(fmt_hud_);
     SafeRelease(fmt_hud_bold_);
     SafeRelease(fmt_small_);
+    SafeRelease(fmt_magic_);
+    magic_fmt_px_ = 0.0f;
     text_dpi_scale_ = 0.0f;
 
     SafeRelease(mac_arrow_geom_);
@@ -292,6 +294,12 @@ void D3DRenderer::ReleaseSwapChainResources() {
     loop_bmp_w_ = 0;
     loop_bmp_h_ = 0;
 #endif
+    SafeRelease(magic_tail_bitmap_);
+    magic_tail_bmp_id_ = 0;
+    magic_tail_bmp_w_ = 0;
+    magic_tail_bmp_h_ = 0;
+    SafeRelease(prev_frame_bitmap_);
+    has_prev_frame_bitmap_ = false;
     SafeRelease(frame_bitmap_);
     SafeRelease(brush_);
     SafeRelease(d2d_ctx_);
@@ -397,7 +405,9 @@ bool D3DRenderer::BuildCursorGeometry() {
     return SUCCEEDED(hr);
 }
 
-void D3DRenderer::SyncFramebuffer(RfbSession* session, uint64_t now_ms) {
+void D3DRenderer::SyncFramebuffer(RfbSession* session,
+                                  uint64_t now_ms,
+                                  MagicTextOverlayEngine* magic_overlay) {
     if (!session || !d2d_rt_) return;
 
     const uint64_t latest_gen = session->GetFrameGeneration();
@@ -415,6 +425,12 @@ void D3DRenderer::SyncFramebuffer(RfbSession* session, uint64_t now_ms) {
     const size_t expected_bytes = static_cast<size_t>(fb.height) * fb.stride_bytes;
     const bool need_recreate = (!frame_bitmap_ || resized || fb.width != fb_width_ || fb.height != fb_height_);
     if (need_recreate) {
+        SafeRelease(magic_tail_bitmap_);
+        magic_tail_bmp_id_ = 0;
+        magic_tail_bmp_w_ = 0;
+        magic_tail_bmp_h_ = 0;
+        SafeRelease(prev_frame_bitmap_);
+        has_prev_frame_bitmap_ = false;
         SafeRelease(frame_bitmap_);
         scroll_interp_.ResetAnimation();
 #if MAC_MIRROR_HAS_FRAME_INTERPOLATOR
@@ -431,6 +447,9 @@ void D3DRenderer::SyncFramebuffer(RfbSession* session, uint64_t now_ms) {
         HRESULT hr = d2d_rt_->CreateBitmap(
             D2D1::SizeU(fb.width, fb.height), fb.pixels_bgra, fb.stride_bytes, &bmp_props, &frame_bitmap_);
         if (SUCCEEDED(hr) && frame_bitmap_) {
+            (void)d2d_rt_->CreateBitmap(
+                D2D1::SizeU(fb.width, fb.height), fb.pixels_bgra, fb.stride_bytes, &bmp_props, &prev_frame_bitmap_);
+            has_prev_frame_bitmap_ = false;
             fb_width_ = fb.width;
             fb_height_ = fb.height;
             uploaded_frame_gen_ = fb.generation;
@@ -477,6 +496,10 @@ void D3DRenderer::SyncFramebuffer(RfbSession* session, uint64_t now_ms) {
     if (prev_fb_bgra_.size() == expected_bytes && dirty_bounds.w > 0 && dirty_bounds.h > 0) {
         scroll_interp_.OnFrameUpdated(
             now_ms, prev_fb_bgra_.data(), fb.pixels_bgra, fb.width, fb.height, fb.stride_bytes, dirty_bounds);
+        if (magic_overlay) {
+            magic_overlay->ObserveFrameDiff(
+                prev_fb_bgra_.data(), fb.pixels_bgra, fb.width, fb.height, fb.stride_bytes, now_ms, fb.generation);
+        }
     }
 
 #if MAC_MIRROR_HAS_FRAME_INTERPOLATOR
@@ -502,6 +525,14 @@ void D3DRenderer::SyncFramebuffer(RfbSession* session, uint64_t now_ms) {
             AnimRoi{dirty_bounds.x, dirty_bounds.y, dirty_bounds.w, dirty_bounds.h});
     }
 #endif
+
+    // Snapshot current GPU frame into prev_frame_bitmap_ before applying new dirty rects,
+    // enabling zero-duplication dual-frame edge compositing during rigid 2D scroll glides.
+    if (prev_frame_bitmap_ && frame_bitmap_) {
+        if (SUCCEEDED(prev_frame_bitmap_->CopyFromBitmap(nullptr, frame_bitmap_, nullptr))) {
+            has_prev_frame_bitmap_ = true;
+        }
+    }
 
     if (dirty_rects.empty()) {
         D2D1_RECT_U full_rect = D2D1::RectU(0, 0, fb.width, fb.height);
@@ -542,9 +573,17 @@ bool D3DRenderer::RenderFrame(const RenderUiState& state, UiHitRegions* out_regi
     UiHitRegions regions = {};
     regions.remote_viewport = ComputeAspectViewport(width_, height_, fb_width_, fb_height_);
 
+    const ScrollVisualState& sv = scroll_interp_.state();
+    const bool rigid_scroll_active =
+        !state.show_modal && sv.active && sv.region.w > 0 && sv.region.h > 0 &&
+        (std::fabs(sv.offset_x) >= ScrollMotionInterpolator::kSettleThresholdPx ||
+         std::fabs(sv.offset_y) >= ScrollMotionInterpolator::kSettleThresholdPx);
+
 #if MAC_MIRROR_HAS_FRAME_INTERPOLATOR
+    // Rigid 2D scroll translation ALWAYS takes priority over optical-flow / CNN warping
+    // so dense scrolling typography stays 100% razor-sharp with zero per-block wobble.
     ID2D1Bitmap* interp_bmp =
-        (!state.show_modal && state.frame_gen_mode != FrameGenMode::Off)
+        (!state.show_modal && !rigid_scroll_active && state.frame_gen_mode != FrameGenMode::Off)
             ? frame_interp_.SynthesizeBeforeD2D(d2d_rt_, state.frame_gen_mode, state.now_ms)
             : nullptr;
 #else
@@ -614,15 +653,13 @@ bool D3DRenderer::RenderFrame(const RenderUiState& state, UiHitRegions* out_regi
             const D2D1_RECT_F interp_src = D2D1::RectF(0.0f, 0.0f, interp_sz.width, interp_sz.height);
             draw_bmp(interp_bmp, dst_rect, interp_src);
         } else {
-            // 1. Always draw the full crisp framebuffer first (fixed UI + newly revealed edge strip).
+            // 1. Always draw the full crisp framebuffer first (stationary headers, sidebars, chrome).
             draw_bmp(frame_bitmap_, dst_rect, src_rect);
 
-            // 2. If FrameGen is Off and a wheel-triggered vertical scroll glide is active, smoothly slide
-            //    ONLY the scrolled region inside a tight clip rect at 60/120Hz with 100% original text pixels.
-            const ScrollVisualState& sv = scroll_interp_.state();
-            if (!state.show_modal && state.frame_gen_mode == FrameGenMode::Off &&
-                sv.active && std::fabs(sv.offset_y) >= ScrollMotionInterpolator::kSettleThresholdPx &&
-                sv.region.w > 0 && sv.region.h > 0) {
+            // 2. When rigid 2D text scroll translation is active, composite prev_frame (exiting edge)
+            //    + curr_frame (gliding/entering slab) inside the tightened moving viewport at 60/120Hz
+            //    with 100% native-sharp pixels and ZERO edge duplication or wobble.
+            if (rigid_scroll_active) {
                 const float sx = regions.remote_viewport.width() / static_cast<float>(fb_width_);
                 const float sy = regions.remote_viewport.height() / static_cast<float>(fb_height_);
                 const D2D1_RECT_F clip_dst = D2D1::RectF(
@@ -630,20 +667,47 @@ bool D3DRenderer::RenderFrame(const RenderUiState& state, UiHitRegions* out_regi
                     regions.remote_viewport.top + static_cast<float>(sv.region.y) * sy,
                     regions.remote_viewport.left + static_cast<float>(sv.region.x + sv.region.w) * sx,
                     regions.remote_viewport.top + static_cast<float>(sv.region.y + sv.region.h) * sy);
-                const float dy_vp = sv.offset_y * sy;
-                const D2D1_RECT_F shifted_dst = D2D1::RectF(
-                    clip_dst.left,
-                    clip_dst.top + dy_vp,
-                    clip_dst.right,
-                    clip_dst.bottom + dy_vp);
                 const D2D1_RECT_F region_src = D2D1::RectF(
                     static_cast<float>(sv.region.x),
                     static_cast<float>(sv.region.y),
                     static_cast<float>(sv.region.x + sv.region.w),
                     static_cast<float>(sv.region.y + sv.region.h));
 
+                const float dx_vp = sv.offset_x * sx;
+                const float dy_vp = sv.offset_y * sy;
+
                 d2d_rt_->PushAxisAlignedClip(clip_dst, D2D1_ANTIALIAS_MODE_ALIASED);
-                draw_bmp(frame_bitmap_, shifted_dst, region_src);
+
+                // Layer A: Exiting edge from previous frame aligned seamlessly at (offset - last_d)
+                if (prev_frame_bitmap_ && has_prev_frame_bitmap_ && sv.has_prev_composite) {
+                    const float prev_dx_vp = (sv.offset_x - static_cast<float>(sv.last_dx)) * sx;
+                    const float prev_dy_vp = (sv.offset_y - static_cast<float>(sv.last_dy)) * sy;
+                    const D2D1_RECT_F prev_shifted_dst = D2D1::RectF(
+                        clip_dst.left + prev_dx_vp,
+                        clip_dst.top + prev_dy_vp,
+                        clip_dst.right + prev_dx_vp,
+                        clip_dst.bottom + prev_dy_vp);
+                    draw_bmp(prev_frame_bitmap_, prev_shifted_dst, region_src);
+                }
+
+                // Layer B: Current frame gliding smoothly toward 0, clipped to valid non-duplicated region
+                const D2D1_RECT_F curr_valid_clip = D2D1::RectF(
+                    clip_dst.left + std::max(0.0f, dx_vp),
+                    clip_dst.top + std::max(0.0f, dy_vp),
+                    clip_dst.right + std::min(0.0f, dx_vp),
+                    clip_dst.bottom + std::min(0.0f, dy_vp));
+                if (curr_valid_clip.right > curr_valid_clip.left &&
+                    curr_valid_clip.bottom > curr_valid_clip.top) {
+                    const D2D1_RECT_F shifted_dst = D2D1::RectF(
+                        clip_dst.left + dx_vp,
+                        clip_dst.top + dy_vp,
+                        clip_dst.right + dx_vp,
+                        clip_dst.bottom + dy_vp);
+                    d2d_rt_->PushAxisAlignedClip(curr_valid_clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                    draw_bmp(frame_bitmap_, shifted_dst, region_src);
+                    d2d_rt_->PopAxisAlignedClip();
+                }
+
                 d2d_rt_->PopAxisAlignedClip();
             }
         }
@@ -667,6 +731,10 @@ bool D3DRenderer::RenderFrame(const RenderUiState& state, UiHitRegions* out_regi
             draw_bmp(loop_roi_bitmap_, roi_dst, roi_src);
         }
 #endif
+    }
+
+    if (!state.show_modal && state.magic_overlay.active && frame_bitmap_ && fb_width_ > 0 && fb_height_ > 0) {
+        DrawMagicTextOverlay(state, regions.remote_viewport);
     }
 
     if (state.show_modal) {
@@ -1015,9 +1083,9 @@ void D3DRenderer::DrawFloatingHud(const RenderUiState& state, UiHitRegions* regi
     const float cw = static_cast<float>(width_);
     const float base_s = std::clamp(state.dpi_scale, 0.75f, 4.0f);
     // Fit comfortably even if user shrinks windowed mode to 640px.
-    const float s = std::min(base_s, std::max(0.52f, (cw - 24.0f) / 894.0f));
+    const float s = std::min(base_s, std::max(0.50f, (cw - 24.0f) / 990.0f));
 
-    const float pill_w = 886.0f * s;
+    const float pill_w = 982.0f * s;
     const float pill_h = 42.0f * s;
     const float target_top = 12.0f * s;
     const float hidden_top = -pill_h - 8.0f * s;
@@ -1190,6 +1258,37 @@ void D3DRenderer::DrawFloatingHud(const RenderUiState& state, UiHitRegions* regi
     draw_divider(x);
     x += 10.0f * s;
 
+    // 4b. [Magic+ / Magic / Magic:Off] Seamless local typing overlay toggle
+    RectF magic_btn{x, cy - 14.0f * s, x + 76.0f * s, cy + 14.0f * s};
+    regions->hud_magic_button = magic_btn;
+    const bool magic_hover = magic_btn.contains(state.mouse_x, state.mouse_y);
+    D2D1_ROUNDED_RECT magic_rr = D2D1::RoundedRect(ToD2DRect(magic_btn), 14.0f * s, 14.0f * s);
+    if (state.magic_typing_enabled) {
+        const D2D1_COLOR_F accent = state.magic_helper_connected ? RgbaHex(0x34D399, 1.0f) : RgbaHex(0x60A5FA, 1.0f);
+        brush_->SetColor(magic_hover ? RgbaHex(0x1D3633, 1.0f) : RgbaHex(0x162A28, 1.0f));
+        d2d_rt_->FillRoundedRectangle(magic_rr, brush_);
+        brush_->SetColor(D2D1::ColorF(accent.r, accent.g, accent.b, 0.75f));
+        d2d_rt_->DrawRoundedRectangle(magic_rr, brush_, 1.0f * s);
+        DrawTextLine(state.magic_helper_connected ? L"Magic+" : L"Magic",
+                     fmt_hud_bold_,
+                     magic_btn,
+                     accent,
+                     DWRITE_TEXT_ALIGNMENT_CENTER);
+    } else {
+        brush_->SetColor(magic_hover ? RgbaHex(0x293247, 1.0f) : RgbaHex(0x1D2332, 1.0f));
+        d2d_rt_->FillRoundedRectangle(magic_rr, brush_);
+        brush_->SetColor(RgbaHex(0x313B52, 1.0f));
+        d2d_rt_->DrawRoundedRectangle(magic_rr, brush_, 1.0f * s);
+        DrawTextLine(L"Magic:Off",
+                     fmt_hud_,
+                     magic_btn,
+                     RgbaHex(0x94A3B8, 1.0f),
+                     DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+    x += 86.0f * s;
+    draw_divider(x);
+    x += 10.0f * s;
+
     // 5. [Ctrl↔⌘ / Ctrl=Ctrl] modifier swap toggle
     RectF km_btn{x, cy - 14.0f * s, x + 78.0f * s, cy + 14.0f * s};
     regions->hud_keymap_button = km_btn;
@@ -1252,6 +1351,200 @@ void D3DRenderer::DrawFloatingHud(const RenderUiState& state, UiHitRegions* regi
                  quit_btn,
                  RgbaHex(0xFF8090, 1.0f),
                  DWRITE_TEXT_ALIGNMENT_CENTER);
+}
+
+bool D3DRenderer::EnsureMagicTextFormat(float font_px, bool monospace) {
+    if (!dwrite_factory_) return false;
+    const float clamped_px = std::clamp(font_px, 9.0f, 64.0f);
+    if (fmt_magic_ && magic_fmt_mono_ == monospace && std::fabs(magic_fmt_px_ - clamped_px) < 0.35f) {
+        return true;
+    }
+    SafeRelease(fmt_magic_);
+    const wchar_t* family = monospace ? L"Consolas" : L"Malgun Gothic";
+    HRESULT hr = dwrite_factory_->CreateTextFormat(family,
+                                                   nullptr,
+                                                   DWRITE_FONT_WEIGHT_REGULAR,
+                                                   DWRITE_FONT_STYLE_NORMAL,
+                                                   DWRITE_FONT_STRETCH_NORMAL,
+                                                   clamped_px,
+                                                   L"ko-KR",
+                                                   &fmt_magic_);
+    if (FAILED(hr) || !fmt_magic_) {
+        hr = dwrite_factory_->CreateTextFormat(L"Segoe UI",
+                                               nullptr,
+                                               DWRITE_FONT_WEIGHT_REGULAR,
+                                               DWRITE_FONT_STYLE_NORMAL,
+                                               DWRITE_FONT_STRETCH_NORMAL,
+                                               clamped_px,
+                                               L"ko-KR",
+                                               &fmt_magic_);
+        if (FAILED(hr) || !fmt_magic_) {
+            return false;
+        }
+    }
+    fmt_magic_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    fmt_magic_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    fmt_magic_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    magic_fmt_px_ = clamped_px;
+    magic_fmt_mono_ = monospace;
+    return true;
+}
+
+void D3DRenderer::DrawMagicTextOverlay(const RenderUiState& state, const RectF& remote_viewport) {
+    const MagicOverlayRenderState& mo = state.magic_overlay;
+    if (!d2d_rt_ || !dwrite_factory_ || !brush_ || !mo.active || mo.opacity <= 0.01f) {
+        return;
+    }
+    if (fb_width_ == 0 || fb_height_ == 0 || remote_viewport.empty()) {
+        return;
+    }
+
+    const float sx = remote_viewport.width() / static_cast<float>(fb_width_);
+    const float sy = remote_viewport.height() / static_cast<float>(fb_height_);
+
+    const float origin_x = remote_viewport.left + mo.caret_origin_x * sx;
+    const float line_top = remote_viewport.top + mo.line_top * sy;
+    const float line_h = std::max(10.0f, mo.line_height * sy);
+    const float line_bot = line_top + line_h;
+
+    const float clip_left = std::max(remote_viewport.left, remote_viewport.left + mo.box_left * sx);
+    const float clip_right = std::min(remote_viewport.right, remote_viewport.left + mo.box_right * sx);
+    if (clip_right <= clip_left + 8.0f) {
+        return;
+    }
+
+    const float font_px = std::clamp(mo.font_size_fb * sy, 9.0f, 64.0f);
+    if (!EnsureMagicTextFormat(font_px, mo.prefer_monospace)) {
+        return;
+    }
+
+    // Build UTF-16 text (wchar_t is 16-bit UTF-16 on Windows, identical to char16_t)
+    std::wstring display_text;
+    display_text.reserve(mo.committed_utf16.size() + mo.composing_utf16.size());
+    for (char16_t ch : mo.committed_utf16) {
+        display_text.push_back(static_cast<wchar_t>(ch));
+    }
+    const UINT32 comp_start = static_cast<UINT32>(display_text.size());
+    for (char16_t ch : mo.composing_utf16) {
+        display_text.push_back(static_cast<wchar_t>(ch));
+    }
+    const UINT32 comp_len = static_cast<UINT32>(mo.composing_utf16.size());
+
+    IDWriteTextLayout* layout = nullptr;
+    float text_advance = 0.0f;
+    if (!display_text.empty()) {
+        HRESULT hr = dwrite_factory_->CreateTextLayout(display_text.c_str(),
+                                                       static_cast<UINT32>(display_text.size()),
+                                                       fmt_magic_,
+                                                       8192.0f,
+                                                       line_h,
+                                                       &layout);
+        if (SUCCEEDED(hr) && layout) {
+            DWRITE_TEXT_METRICS metrics = {};
+            if (SUCCEEDED(layout->GetMetrics(&metrics))) {
+                text_advance = metrics.widthIncludingTrailingWhitespace;
+            }
+        }
+    }
+
+    // Upload clean right-tail pixel strip once per capture ID (for mid-sentence insertions)
+    if (mo.tail_bgra && mo.tail_w > 0 && mo.tail_h > 0 && mo.tail_capture_id != 0) {
+        if (!magic_tail_bitmap_ || magic_tail_bmp_id_ != mo.tail_capture_id ||
+            magic_tail_bmp_w_ != mo.tail_w || magic_tail_bmp_h_ != mo.tail_h) {
+            SafeRelease(magic_tail_bitmap_);
+            magic_tail_bmp_id_ = 0;
+            magic_tail_bmp_w_ = 0;
+            magic_tail_bmp_h_ = 0;
+            D2D1_BITMAP_PROPERTIES tail_props = D2D1::BitmapProperties(
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
+            HRESULT thr = d2d_rt_->CreateBitmap(
+                D2D1::SizeU(mo.tail_w, mo.tail_h), mo.tail_bgra, mo.tail_w * 4u, &tail_props, &magic_tail_bitmap_);
+            if (SUCCEEDED(thr) && magic_tail_bitmap_) {
+                magic_tail_bmp_id_ = mo.tail_capture_id;
+                magic_tail_bmp_w_ = mo.tail_w;
+                magic_tail_bmp_h_ = mo.tail_h;
+            }
+        }
+    }
+
+    // If typed text grows beyond the input box right edge, shift left so the caret stays visible.
+    const float max_caret_x = clip_right - 4.0f;
+    float draw_origin_x = origin_x;
+    if (draw_origin_x + text_advance > max_caret_x) {
+        draw_origin_x = max_caret_x - text_advance;
+    }
+
+    const float mask_left = std::max(clip_left, std::min(origin_x - 2.0f, draw_origin_x - 2.0f));
+    const float mask_right = clip_right;
+    const D2D1_RECT_F clip_rect = D2D1::RectF(clip_left, line_top - 2.0f, clip_right, line_bot + 2.0f);
+    const D2D1_RECT_F mask_rect = D2D1::RectF(mask_left, line_top - 1.0f, mask_right, line_bot + 1.0f);
+
+    const float alpha = std::clamp(mo.opacity, 0.0f, 1.0f);
+    const D2D1_COLOR_F bg_col = D2D1::ColorF(
+        static_cast<float>(mo.bg_color.r) / 255.0f,
+        static_cast<float>(mo.bg_color.g) / 255.0f,
+        static_cast<float>(mo.bg_color.b) / 255.0f,
+        alpha);
+    const D2D1_COLOR_F fg_col = D2D1::ColorF(
+        static_cast<float>(mo.fg_color.r) / 255.0f,
+        static_cast<float>(mo.fg_color.g) / 255.0f,
+        static_cast<float>(mo.fg_color.b) / 255.0f,
+        alpha);
+
+    d2d_rt_->PushAxisAlignedClip(clip_rect, D2D1_ANTIALIAS_MODE_ALIASED);
+
+    // 1. Camouflage patch matching the exact remote input background hides delayed server glyphs.
+    brush_->SetColor(bg_col);
+    d2d_rt_->FillRectangle(mask_rect, brush_);
+
+    // 2. Shift pre-existing text right of the caret smoothly rightward as characters are inserted.
+    if (magic_tail_bitmap_ && mo.tail_bgra && magic_tail_bmp_id_ == mo.tail_capture_id) {
+        const float tail_x = draw_origin_x + text_advance + 1.5f;
+        const float tail_w_vp = static_cast<float>(mo.tail_w) * sx;
+        const float tail_h_vp = static_cast<float>(mo.tail_h) * sy;
+        if (tail_x < clip_right) {
+            const D2D1_RECT_F tail_dst = D2D1::RectF(tail_x, line_top, tail_x + tail_w_vp, line_top + tail_h_vp);
+            const D2D1_RECT_F tail_src = D2D1::RectF(
+                0.0f, 0.0f, static_cast<float>(mo.tail_w), static_cast<float>(mo.tail_h));
+            d2d_rt_->DrawBitmap(magic_tail_bitmap_, tail_dst, alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, tail_src);
+        }
+    }
+
+    // 3. Render 0ms locally-buffered English + Korean text via DirectWrite ClearType.
+    if (layout) {
+        brush_->SetColor(fg_col);
+        d2d_rt_->DrawTextLayout(
+            D2D1::Point2F(draw_origin_x, line_top), layout, brush_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+        // 4. Draw subtle macOS-style composition underline beneath an active Korean syllable.
+        if (comp_len > 0) {
+            DWRITE_HIT_TEST_METRICS hm = {};
+            UINT32 actual_count = 0;
+            if (SUCCEEDED(layout->HitTestTextRange(comp_start, comp_len, 0.0f, 0.0f, &hm, 1, &actual_count)) &&
+                actual_count > 0 && hm.width > 1.0f) {
+                const float ul_y = std::min(line_bot - 1.0f, line_top + hm.top + hm.height - 0.5f);
+                brush_->SetColor(D2D1::ColorF(fg_col.r, fg_col.g, fg_col.b, alpha * 0.72f));
+                d2d_rt_->DrawLine(D2D1::Point2F(draw_origin_x + hm.left, ul_y),
+                                  D2D1::Point2F(draw_origin_x + hm.left + hm.width, ul_y),
+                                  brush_,
+                                  std::max(1.2f, 1.35f * sy));
+            }
+        }
+    }
+
+    // 5. Crisp native-feel blinking text caret right after the typed characters.
+    if (mo.caret_visible) {
+        const float caret_x = std::clamp(draw_origin_x + text_advance + 0.5f, clip_left + 1.0f, clip_right - 1.0f);
+        const float caret_pad = std::max(1.0f, line_h * 0.08f);
+        brush_->SetColor(D2D1::ColorF(fg_col.r, fg_col.g, fg_col.b, alpha * 0.92f));
+        d2d_rt_->DrawLine(D2D1::Point2F(caret_x, line_top + caret_pad),
+                          D2D1::Point2F(caret_x, line_bot - caret_pad),
+                          brush_,
+                          std::max(1.2f, 1.5f * sx));
+    }
+
+    d2d_rt_->PopAxisAlignedClip();
+    SafeRelease(layout);
 }
 
 void D3DRenderer::DrawMacVectorCursor(float x, float y, float scale) {

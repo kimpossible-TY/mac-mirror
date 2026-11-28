@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "frame_gen_mode.h"
+#include "magic_text_overlay.h"
 #include "rfb_session.h"
 #include "scroll_smoother.h"
 #if __has_include("d3d_frame_interpolator.h")
@@ -90,6 +91,11 @@ struct RenderUiState {
     // Auto-hide Floating Pill HUD (0.0 = hidden, 1.0 = fully visible)
     float hud_reveal = 0.0f;
     bool dragging_cursor_slider = false;
+
+    // Seamless In-Place Magic Text Overlay
+    bool magic_typing_enabled = true;
+    bool magic_helper_connected = false;
+    MagicOverlayRenderState magic_overlay;
 };
 
 struct UiHitRegions {
@@ -109,6 +115,7 @@ struct UiHitRegions {
     RectF hud_slider_hit_box;
     RectF hud_quality_button;
     RectF hud_framegen_button;
+    RectF hud_magic_button;
     RectF hud_keymap_button;
     RectF hud_window_button;
     RectF hud_exit_button;
@@ -128,11 +135,24 @@ public:
     bool Resize(uint32_t width, uint32_t height, float dpi_scale);
 
     // Uploads any new dirty rectangles from session if GetFrameGeneration() advanced.
-    void SyncFramebuffer(RfbSession* session, uint64_t now_ms);
+    void SyncFramebuffer(RfbSession* session,
+                         uint64_t now_ms,
+                         MagicTextOverlayEngine* magic_overlay = nullptr);
 
-    // Wheel-scroll translation smoothing hooks (no-op on Stage Manager / non-scroll updates).
+    const uint8_t* last_fb_bgra() const noexcept {
+        return prev_fb_bgra_.empty() ? nullptr : prev_fb_bgra_.data();
+    }
+    uint32_t last_fb_stride() const noexcept { return fb_width_ * 4u; }
+
+    // Rigid 2D scroll translation smoothing hooks (priority over optical-flow/CNN during text scrolls).
     void NotifyVerticalWheel(uint64_t now_ms, int steps_vertical) noexcept {
         scroll_interp_.NotifyVerticalWheel(now_ms, steps_vertical);
+    }
+    void NotifyHorizontalWheel(uint64_t now_ms, int steps_horizontal) noexcept {
+        scroll_interp_.NotifyHorizontalWheel(now_ms, steps_horizontal);
+    }
+    void NotifyScrollInput(uint64_t now_ms) noexcept {
+        scroll_interp_.NotifyScrollInput(now_ms);
     }
     bool AdvanceScrollAnimation(uint64_t now_ms) noexcept {
         return scroll_interp_.Advance(now_ms);
@@ -200,6 +220,8 @@ private:
                         bool show_caret,
                         float dpi_scale);
     void DrawFloatingHud(const RenderUiState& state, UiHitRegions* regions);
+    void DrawMagicTextOverlay(const RenderUiState& state, const RectF& remote_viewport);
+    bool EnsureMagicTextFormat(float font_px, bool monospace);
     void DrawMacVectorCursor(float x, float y, float scale);
 
     void DrawTextLine(const std::wstring& text,
@@ -226,6 +248,8 @@ private:
     ID2D1PathGeometry* mac_arrow_geom_ = nullptr;
 
     ID2D1Bitmap* frame_bitmap_ = nullptr;
+    ID2D1Bitmap* prev_frame_bitmap_ = nullptr;
+    bool has_prev_frame_bitmap_ = false;
     uint32_t fb_width_ = 0;
     uint32_t fb_height_ = 0;
     uint64_t uploaded_frame_gen_ = 0;
@@ -252,6 +276,14 @@ private:
     IDWriteTextFormat* fmt_hud_ = nullptr;
     IDWriteTextFormat* fmt_hud_bold_ = nullptr;
     IDWriteTextFormat* fmt_small_ = nullptr;
+
+    IDWriteTextFormat* fmt_magic_ = nullptr;
+    float magic_fmt_px_ = 0.0f;
+    bool magic_fmt_mono_ = false;
+    ID2D1Bitmap* magic_tail_bitmap_ = nullptr;
+    uint64_t magic_tail_bmp_id_ = 0;
+    uint32_t magic_tail_bmp_w_ = 0;
+    uint32_t magic_tail_bmp_h_ = 0;
 };
 
 }  // namespace mac_mirror

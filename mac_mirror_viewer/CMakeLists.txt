@@ -64,6 +64,7 @@ if(WIN32)
 
     target_include_directories(mac-mirror-viewer PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/core_client"
         "${CMAKE_CURRENT_SOURCE_DIR}/win_ui"
     )
 

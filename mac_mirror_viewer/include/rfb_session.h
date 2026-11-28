@@ -249,6 +249,24 @@ public:
                                 int32_t steps_horizontal = 0,
                                 uint8_t current_button_mask = 0) = 0;
     virtual void SendKeyEvent(uint32_t keysym, bool down) = 0;
+    virtual void EnqueueKeyTap(uint32_t keysym,
+                               uint32_t group_id = 0,
+                               bool cancellable = false,
+                               uint32_t hold_ms = 0) {
+        (void)group_id;
+        (void)cancellable;
+        (void)hold_ms;
+        SendKeyEvent(keysym, true);
+        SendKeyEvent(keysym, false);
+    }
+    virtual bool TryCancelPendingKeyInGroup(uint32_t group_id) {
+        (void)group_id;
+        return false;
+    }
+    virtual void FlushPendingKeys() {}
+    virtual size_t GetPendingKeyCount() const noexcept { return 0; }
+    // Milliseconds elapsed since the last wire key event was transmitted (0 while queue is non-empty).
+    virtual uint64_t GetKeyQueueIdleMs() const noexcept { return 0; }
     virtual void SendClientCutText(const std::string& text) { (void)text; }
 
     // Runtime quality mode & full refresh control.

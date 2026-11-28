@@ -126,7 +126,8 @@ std::string SerializeUiPrefsJson(const UiPrefs& prefs) {
         << "  \"quality_mode\": \"" << mode_str << "\",\n"
         << "  \"frame_gen\": \"" << FrameGenModeToString(prefs.frame_gen_mode) << "\",\n"
         << "  \"fullscreen\": " << (prefs.fullscreen ? "true" : "false") << ",\n"
-        << "  \"swap_ctrl_cmd\": " << (prefs.swap_ctrl_cmd ? "true" : "false") << "\n"
+        << "  \"swap_ctrl_cmd\": " << (prefs.swap_ctrl_cmd ? "true" : "false") << ",\n"
+        << "  \"magic_typing\": " << (prefs.magic_typing ? "true" : "false") << "\n"
         << "}\n";
     return oss.str();
 }
@@ -180,6 +181,15 @@ bool ParseUiPrefsJson(const std::string& json_text, UiPrefs* out_prefs) {
             parsed.swap_ctrl_cmd = true;
         } else if (json_text.compare(swap_pos, 5, "false") == 0) {
             parsed.swap_ctrl_cmd = false;
+        }
+    }
+
+    size_t magic_pos = FindJsonKeyColon(json_text, "magic_typing");
+    if (magic_pos != std::string::npos) {
+        if (json_text.compare(magic_pos, 4, "true") == 0) {
+            parsed.magic_typing = true;
+        } else if (json_text.compare(magic_pos, 5, "false") == 0) {
+            parsed.magic_typing = false;
         }
     }
 
@@ -339,6 +349,24 @@ bool ParseCommandLineArgs(const std::vector<std::string>& args, AppOptions* opti
         } else if (flag == "--no-swap-ctrl-cmd") {
             options->prefs.swap_ctrl_cmd = false;
             options->swap_ctrl_cmd_set = true;
+        } else if (flag == "--magic-typing") {
+            options->prefs.magic_typing = true;
+            options->magic_typing_set = true;
+        } else if (flag == "--no-magic-typing") {
+            options->prefs.magic_typing = false;
+            options->magic_typing_set = true;
+        } else if (flag == "--helper-port") {
+            std::string val;
+            if (!consume_value(&val)) return false;
+            uint16_t hp = 0;
+            if (!ParsePortNumber(TrimAscii(val), &hp)) {
+                options->error_message = "Invalid --helper-port value: " + val;
+                return false;
+            }
+            options->helper_port = hp;
+            options->helper_enabled = true;
+        } else if (flag == "--no-helper") {
+            options->helper_enabled = false;
         } else if (flag == "--host") {
             std::string val;
             if (!consume_value(&val)) return false;
@@ -445,6 +473,10 @@ std::string FormatUsageText() {
            "  --windowed                 Start in windowed mode instead of borderless fullscreen\n"
            "  --swap-ctrl-cmd            Swap Windows Ctrl and macOS Command (default: on)\n"
            "  --no-swap-ctrl-cmd         Keep Windows Ctrl as macOS Control and Win as Command\n"
+           "  --magic-typing             Enable seamless in-place Magic Text Overlay (default: on)\n"
+           "  --no-magic-typing          Disable Magic Text Overlay\n"
+           "  --helper-port <port>       Mac Accessibility helper TCP port (default: 5901)\n"
+           "  --no-helper                Disable Mac Accessibility helper connection (fallback only)\n"
            "  --auto-user <username>     Automated test username (in-memory only)\n"
            "  --auto-pass-env <ENV>      Read automated test password from ENV (in-memory only)\n"
            "  -h, --help                 Show this help message\n";

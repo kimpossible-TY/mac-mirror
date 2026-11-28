@@ -3,11 +3,13 @@
 #include "rfb_adaptive.h"
 #include "rfb_crypto.h"
 #include "rfb_decoder.h"
+#include "rfb_key_queue.h"
 #include "rfb_transport.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -89,21 +91,31 @@ public:
                 std::lock_guard<std::mutex> qlock(ctrl_mutex_);
                 adaptive_ = AdaptiveQualityController(config_.initial_quality);
             }
+            {
+                std::lock_guard<std::mutex> klock(key_mutex_);
+                key_queue_.Clear();
+            }
 
             worker_ = std::thread(&RfbSessionImpl::WorkerMain, this);
+            key_worker_ = std::thread(&RfbSessionImpl::KeySenderMain, this);
         }
         return true;
     }
 
     void Stop() override {
         stop_requested_.store(true, std::memory_order_release);
+        key_cv_.notify_all();
         transport_.Abort();
 
         std::thread to_join;
+        std::thread key_to_join;
         {
             std::lock_guard<std::mutex> lock(lifecycle_mutex_);
             if (worker_.joinable()) {
                 to_join = std::move(worker_);
+            }
+            if (key_worker_.joinable()) {
+                key_to_join = std::move(key_worker_);
             }
         }
         if (to_join.joinable()) {
@@ -112,6 +124,17 @@ public:
             } else {
                 to_join.join();
             }
+        }
+        if (key_to_join.joinable()) {
+            if (key_to_join.get_id() == std::this_thread::get_id()) {
+                key_to_join.detach();
+            } else {
+                key_to_join.join();
+            }
+        }
+        {
+            std::lock_guard<std::mutex> klock(key_mutex_);
+            key_queue_.Clear();
         }
         transport_.Close();
         if (state_.load(std::memory_order_acquire) != SessionState::Error) {
@@ -217,9 +240,54 @@ public:
             return;
         }
         MarkInputActivity();
-        uint8_t pkt[8] = {4u, static_cast<uint8_t>(down ? 1u : 0u), 0u, 0u, 0, 0, 0, 0};
-        WriteBE32(pkt + 4, keysym);
-        transport_.SendAll(pkt, sizeof(pkt));
+        {
+            std::lock_guard<std::mutex> lock(key_mutex_);
+            key_queue_.EnqueueRaw(keysym, down, RfbKeyQueue::Clock::now());
+        }
+        key_cv_.notify_one();
+    }
+
+    void EnqueueKeyTap(uint32_t keysym,
+                       uint32_t group_id,
+                       bool cancellable,
+                       uint32_t hold_ms) override {
+        if (config_.view_only || GetState() != SessionState::Connected) {
+            return;
+        }
+        MarkInputActivity();
+        {
+            std::lock_guard<std::mutex> lock(key_mutex_);
+            key_queue_.EnqueueTap(keysym, group_id, cancellable, hold_ms, RfbKeyQueue::Clock::now());
+        }
+        key_cv_.notify_one();
+    }
+
+    bool TryCancelPendingKeyInGroup(uint32_t group_id) override {
+        std::lock_guard<std::mutex> lock(key_mutex_);
+        return key_queue_.TryCancelTailInGroup(group_id);
+    }
+
+    void FlushPendingKeys() override {
+        {
+            std::lock_guard<std::mutex> lock(key_mutex_);
+            key_queue_.FlushHoldTimers(RfbKeyQueue::Clock::now());
+        }
+        key_cv_.notify_one();
+    }
+
+    size_t GetPendingKeyCount() const noexcept override {
+        std::lock_guard<std::mutex> lock(key_mutex_);
+        return key_queue_.PendingCount();
+    }
+
+    uint64_t GetKeyQueueIdleMs() const noexcept override {
+        std::lock_guard<std::mutex> lock(key_mutex_);
+        if (!key_queue_.Empty() || !key_queue_.HasLastSent()) {
+            return 0u;
+        }
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            RfbKeyQueue::Clock::now() - key_queue_.LastSentTime());
+        return elapsed.count() > 0 ? static_cast<uint64_t>(elapsed.count()) : 0u;
     }
 
     void SendClientCutText(const std::string& text) override {
@@ -1025,13 +1093,63 @@ private:
         }
     }
 
+    void KeySenderMain() {
+        std::vector<KeyWireEvent> batch;
+        batch.reserve(2);
+        while (!stop_requested_.load(std::memory_order_acquire)) {
+            RfbKeyQueue::TimePoint next_wake{};
+            bool has_due = false;
+            {
+                std::unique_lock<std::mutex> lock(key_mutex_);
+                if (key_queue_.Empty()) {
+                    key_cv_.wait(lock, [this]() {
+                        return stop_requested_.load(std::memory_order_acquire) || !key_queue_.Empty();
+                    });
+                    if (stop_requested_.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                }
+                const auto now = RfbKeyQueue::Clock::now();
+                has_due = key_queue_.PopDue(now, &batch, &next_wake);
+                if (!has_due && !key_queue_.Empty()) {
+                    key_cv_.wait_until(lock, next_wake);
+                    continue;
+                }
+            }
+
+            if (has_due && !batch.empty() && GetState() == SessionState::Connected &&
+                !stop_requested_.load(std::memory_order_acquire)) {
+                uint8_t wire[16];
+                size_t wire_len = 0;
+                for (const KeyWireEvent& ev : batch) {
+                    if (wire_len + 8u > sizeof(wire)) break;
+                    wire[wire_len + 0] = 4u;
+                    wire[wire_len + 1] = static_cast<uint8_t>(ev.down ? 1u : 0u);
+                    wire[wire_len + 2] = 0u;
+                    wire[wire_len + 3] = 0u;
+                    WriteBE32(wire + wire_len + 4, ev.keysym);
+                    wire_len += 8u;
+                }
+                if (wire_len > 0) {
+                    MarkInputActivity();
+                    transport_.SendAll(wire, wire_len);
+                }
+            }
+        }
+    }
+
     std::mutex lifecycle_mutex_;
     std::thread worker_;
+    std::thread key_worker_;
     ConnectionConfig config_{};
     SessionCallbacks callbacks_{};
 
     RfbTransport transport_;
     RfbDecoder decoder_;
+
+    mutable std::mutex key_mutex_;
+    std::condition_variable key_cv_;
+    RfbKeyQueue key_queue_;
 
     mutable std::mutex fb_mutex_;
     std::vector<Rect> dirty_rects_;

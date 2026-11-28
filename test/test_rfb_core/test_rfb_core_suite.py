@@ -69,6 +69,7 @@ class TestRfbCoreSuite(unittest.TestCase):
             str(CORE_DIR / "rfb_decoder.cpp"),
             str(CORE_DIR / "rfb_session.cpp"),
             str(CORE_DIR / "rfb_transport.cpp"),
+            str(CORE_DIR / "text_helper_client.cpp"),
             str(WIN_UI_DIR / "cli_options.cpp"),
             str(miniz_obj),
         ]
@@ -138,6 +139,7 @@ class TestRfbCoreSuite(unittest.TestCase):
                 str(CORE_DIR / "rfb_decoder.cpp"),
                 str(CORE_DIR / "rfb_session.cpp"),
                 str(CORE_DIR / "rfb_transport.cpp"),
+                str(CORE_DIR / "text_helper_client.cpp"),
                 str(WIN_UI_DIR / "cli_options.cpp"),
                 str(miniz_obj),
             ]
@@ -201,6 +203,7 @@ class TestRfbCoreSuite(unittest.TestCase):
                 str(CORE_DIR / "rfb_decoder.cpp"),
                 str(CORE_DIR / "rfb_session.cpp"),
                 str(CORE_DIR / "rfb_transport.cpp"),
+                str(CORE_DIR / "text_helper_client.cpp"),
                 str(WIN_UI_DIR / "cli_options.cpp"),
                 str(miniz_obj),
             ]

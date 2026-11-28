@@ -1,5 +1,6 @@
 build/
 mac_mirror_viewer/build/
+mac_mirror_helper/mac-mirror-helper
 __pycache__/
 *.pyc
 *.pyo
