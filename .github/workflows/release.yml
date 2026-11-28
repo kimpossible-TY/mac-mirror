@@ -1,0 +1,167 @@
+name: Build & Release Mac Mirror
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag for mac-mirror-viewer.exe (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - "mac_mirror_viewer/**"
+      - "mac_vnc_tunnel.py"
+      - "install.ps1"
+      - "test/**"
+      - ".github/workflows/release.yml"
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mac-mirror-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-viewer:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Ensure MinGW-w64 x86_64 toolchain
+        run: |
+          $candidates = @("C:\msys64\ucrt64\bin", "C:\msys64\mingw64\bin")
+          $mingwBin = $null
+          foreach ($dir in $candidates) {
+            if ((Test-Path (Join-Path $dir "g++.exe")) -and (Test-Path (Join-Path $dir "mingw32-make.exe"))) {
+              $mingwBin = $dir
+              break
+            }
+          }
+          if (!$mingwBin) {
+            choco install mingw --no-progress -y
+            $mingwBin = "C:\ProgramData\mingw64\mingw64\bin"
+          }
+          "$mingwBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "MINGW_BIN=$mingwBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build standalone mac-mirror-viewer.exe
+        run: |
+          $cc = (Join-Path $env:MINGW_BIN "gcc.exe").Replace('\', '/')
+          $cxx = (Join-Path $env:MINGW_BIN "g++.exe").Replace('\', '/')
+          cmake -G "MinGW Makefiles" -S mac_mirror_viewer -B mac_mirror_viewer/build `
+            -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_C_COMPILER=$cc" `
+            "-DCMAKE_CXX_COMPILER=$cxx"
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
+          cmake --build mac_mirror_viewer/build -j 4
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed." }
+
+      - name: Audit zero external DLL dependencies and smoke-test CLI
+        id: assets
+        env:
+          REQUESTED_TAG: ${{ inputs.tag_name }}
+        run: |
+          $exe = "mac_mirror_viewer/build/mac-mirror-viewer.exe"
+          if (!(Test-Path $exe)) { throw "mac-mirror-viewer.exe was not produced." }
+
+          $objdump = Join-Path $env:MINGW_BIN "objdump.exe"
+          $dump = & $objdump -p $exe
+          $dlls = @(
+            $dump |
+              Select-String -Pattern "DLL Name:\s*(\S+)" |
+              ForEach-Object { $_.Matches[0].Groups[1].Value.ToLowerInvariant() }
+          )
+          Write-Host "Imported DLLs: $($dlls -join ', ')"
+          $allowed = @(
+            "advapi32.dll",
+            "bcrypt.dll",
+            "d2d1.dll",
+            "d3d11.dll",
+            "dwmapi.dll",
+            "dwrite.dll",
+            "dxgi.dll",
+            "gdi32.dll",
+            "imm32.dll",
+            "kernel32.dll",
+            "msvcrt.dll",
+            "ole32.dll",
+            "shell32.dll",
+            "ucrtbase.dll",
+            "user32.dll",
+            "ws2_32.dll"
+          )
+          foreach ($dll in $dlls) {
+            if (($allowed -notcontains $dll) -and !$dll.StartsWith("api-ms-win-")) {
+              throw "Unexpected non-system DLL dependency: $dll"
+            }
+          }
+
+          $helpFile = Join-Path $env:RUNNER_TEMP "mac-mirror-help.txt"
+          $errFile = Join-Path $env:RUNNER_TEMP "mac-mirror-err.txt"
+          $proc = Start-Process -FilePath (Resolve-Path $exe).Path -ArgumentList "--help" -Wait -PassThru -RedirectStandardOutput $helpFile -RedirectStandardError $errFile
+          $code = $proc.ExitCode
+          $helpJoined = if (Test-Path $helpFile) { Get-Content $helpFile -Raw } else { "" }
+          $errJoined = if (Test-Path $errFile) { Get-Content $errFile -Raw } else { "" }
+          Remove-Item $helpFile, $errFile -Force -ErrorAction SilentlyContinue
+          Write-Host "Smoke test exit code: $code (0x$($code.ToString('X8')))"
+          Write-Host $helpJoined
+          if ($errJoined) { Write-Host "Stderr: $errJoined" }
+          if ($code -ne 0) { throw "mac-mirror-viewer.exe --help failed with exit code $code." }
+          if ($helpJoined -notmatch "--socks5") { throw "Expected --socks5 option in --help output." }
+
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  mac-mirror-viewer.exe" | Set-Content "$exe.sha256" -Encoding ascii
+
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $env:GITHUB_REF_NAME
+          } elseif ($env:REQUESTED_TAG) {
+            $env:REQUESTED_TAG
+          } else {
+            "v1.0.0"
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Run Python and C++ RFB core tests
+        run: |
+          python -W default -m unittest discover -s test -v
+          if ($LASTEXITCODE -ne 0) { throw "Python / RFB core tests failed." }
+
+      - name: Upload standalone viewer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-mirror-viewer
+          path: |
+            mac_mirror_viewer/build/mac-mirror-viewer.exe
+            mac_mirror_viewer/build/mac-mirror-viewer.exe.sha256
+          if-no-files-found: error
+
+      - name: Publish to GitHub Release
+        if: github.event_name == 'workflow_dispatch' || (github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.assets.outputs.tag }}
+        run: |
+          gh release view $env:RELEASE_TAG *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:RELEASE_TAG --target $env:GITHUB_SHA --title "mac-mirror $env:RELEASE_TAG" --generate-notes
+            if ($LASTEXITCODE -ne 0) { throw "Could not create release $env:RELEASE_TAG." }
+          }
+          gh release upload $env:RELEASE_TAG `
+            mac_mirror_viewer/build/mac-mirror-viewer.exe `
+            mac_mirror_viewer/build/mac-mirror-viewer.exe.sha256 `
+            --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Could not upload release assets." }

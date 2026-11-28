@@ -1,0 +1,1943 @@
+#include "../../mac_mirror_viewer/include/frame_gen_mode.h"
+#include "../../mac_mirror_viewer/include/rfb_session.h"
+#include "../../mac_mirror_viewer/core_client/miniz.h"
+#include "../../mac_mirror_viewer/core_client/rfb_adaptive.h"
+#include "../../mac_mirror_viewer/core_client/rfb_crypto.h"
+#include "../../mac_mirror_viewer/core_client/rfb_decoder.h"
+#include "../../mac_mirror_viewer/core_client/rfb_transport.h"
+#include "../../mac_mirror_viewer/win_ui/cli_options.h"
+#include "../../mac_mirror_viewer/win_ui/clipboard_text.h"
+#include "../../mac_mirror_viewer/win_ui/keymap_win32.h"
+#include "../../mac_mirror_viewer/win_ui/scroll_smoother.h"
+
+#if __has_include("../../mac_mirror_viewer/win_ui/d3d_frame_interpolator.h")
+#include "../../mac_mirror_viewer/win_ui/d3d_frame_interpolator.h"
+#define TEST_HAS_FRAME_INTERPOLATOR 1
+#elif __has_include("d3d_frame_interpolator.h")
+#include "d3d_frame_interpolator.h"
+#define TEST_HAS_FRAME_INTERPOLATOR 1
+#else
+#define TEST_HAS_FRAME_INTERPOLATOR 0
+#endif
+
+#if __has_include("../../mac_mirror_viewer/win_ui/neural_flow_weights.h")
+#include "../../mac_mirror_viewer/win_ui/neural_flow_weights.h"
+#define TEST_HAS_NEURAL_FLOW_WEIGHTS 1
+#elif __has_include("neural_flow_weights.h")
+#include "neural_flow_weights.h"
+#define TEST_HAS_NEURAL_FLOW_WEIGHTS 1
+#else
+#define TEST_HAS_NEURAL_FLOW_WEIGHTS 0
+#endif
+
+#if __has_include("../../mac_mirror_viewer/win_ui/periodic_anim_learner.h")
+#include "../../mac_mirror_viewer/win_ui/periodic_anim_learner.h"
+#define TEST_HAS_PERIODIC_ANIM_LEARNER 1
+#elif __has_include("periodic_anim_learner.h")
+#include "periodic_anim_learner.h"
+#define TEST_HAS_PERIODIC_ANIM_LEARNER 1
+#else
+#define TEST_HAS_PERIODIC_ANIM_LEARNER 0
+#endif
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+using namespace mac_mirror;
+
+int g_failures = 0;
+int g_checks = 0;
+
+#define CHECK_TRUE(expr)                                                                  \
+    do {                                                                                  \
+        ++g_checks;                                                                       \
+        if (!(expr)) {                                                                    \
+            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << ": " #expr << "\n";  \
+            ++g_failures;                                                                 \
+            return;                                                                       \
+        }                                                                                 \
+    } while (0)
+
+#define CHECK_EQ(a, b)                                                                    \
+    do {                                                                                  \
+        ++g_checks;                                                                       \
+        auto _va = (a);                                                                   \
+        auto _vb = (b);                                                                   \
+        if (!(_va == _vb)) {                                                              \
+            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << ": " #a " == " #b    \
+                      << " (" << _va << " vs " << _vb << ")\n";                           \
+            ++g_failures;                                                                 \
+            return;                                                                       \
+        }                                                                                 \
+    } while (0)
+
+std::vector<uint8_t> HexToBytes(const std::string& hex) {
+    std::vector<uint8_t> out;
+    out.reserve(hex.size() / 2);
+    auto nibble = [](char c) -> uint8_t {
+        if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+        if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(10 + (c - 'a'));
+        if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(10 + (c - 'A'));
+        return 0;
+    };
+    for (size_t i = 0; i + 1 < hex.size(); i += 2) {
+        out.push_back(static_cast<uint8_t>((nibble(hex[i]) << 4) | nibble(hex[i + 1])));
+    }
+    return out;
+}
+
+std::string BytesToHex(const uint8_t* data, size_t len) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string s;
+    s.reserve(len * 2);
+    for (size_t i = 0; i < len; ++i) {
+        s.push_back(kHex[(data[i] >> 4) & 0x0F]);
+        s.push_back(kHex[data[i] & 0x0F]);
+    }
+    return s;
+}
+
+// Exact 4096-bit (512-byte) RFC 3526 Group 16 MODP prime advertised by macOS screensharingd!
+const std::vector<uint8_t>& GetMacRfc3526Prime4096() {
+    static const std::vector<uint8_t> kPrime = HexToBytes(
+        "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd1"
+        "29024e088a67cc74020bbea63b139b22514a08798e3404dd"
+        "ef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245"
+        "e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7ed"
+        "ee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3d"
+        "c2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f"
+        "83655d23dca3ad961c62f356208552bb9ed529077096966d"
+        "670c354e4abc9804f1746c08ca18217c32905e462e36ce3b"
+        "e39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9"
+        "de2bcbf6955817183995497cea956ae515d2261898fa0510"
+        "15728e5a8AAAC42DAD33170D04507A33A85521ABDF1CBA64"
+        "ECFB850458DBEF0A8AEA71575D060C7DB3970F85A6E1E4C7"
+        "ABF5AE8CDB0933D71E8C94E04A25619DCEE3D2261AD2EE6B"
+        "F12FFA06D98A0864D87602733EC86A64521F2B18177B200C"
+        "BBE117577A615D6C770988C0BAD946E208E24FA074E5AB31"
+        "43DB5BFCE0FD108E4B82D120A92108011A723C12A787E6D7"
+        "88719A10BDBA5B2699C327186AF4E23C1A946834B6150BDA"
+        "2583E9CA2AD44CE8DBBBC2DB04DE8EF92E8EFC141FBECAA6"
+        "287C59474E6BC05D99B2964FA090C3A2233BA186515BE7ED"
+        "1F612970CEE2D7AFB81BDD762170481CD0069127D5B05AA9"
+        "93B4EA988D8FDDC186FFB7DC90A6C08F4DF435C934063199"
+        "FFFFFFFFFFFFFFFF");
+    return kPrime;
+}
+
+class MemoryByteReader {
+public:
+    explicit MemoryByteReader(std::vector<uint8_t> data) : data_(std::move(data)) {}
+
+    RfbDecoder::ByteReadFn Fn() {
+        return [this](void* dst, size_t len, std::string* err) -> bool {
+            if (pos_ + len > data_.size()) {
+                if (err) *err = "MemoryByteReader EOF";
+                return false;
+            }
+            if (len > 0) {
+                std::memcpy(dst, data_.data() + pos_, len);
+                pos_ += len;
+            }
+            return true;
+        };
+    }
+
+private:
+    std::vector<uint8_t> data_;
+    size_t pos_ = 0;
+};
+
+void AppendBE32(std::vector<uint8_t>* buf, uint32_t v) {
+    buf->push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+    buf->push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    buf->push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    buf->push_back(static_cast<uint8_t>(v & 0xFFu));
+}
+
+void AppendBE16(std::vector<uint8_t>* buf, uint16_t v) {
+    buf->push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    buf->push_back(static_cast<uint8_t>(v & 0xFFu));
+}
+
+std::vector<uint8_t> DeflateSyncFlush(mz_stream* zs, const std::vector<uint8_t>& plain) {
+    std::vector<uint8_t> out;
+    out.resize(plain.size() + 256u + (plain.size() / 16u));
+    zs->next_in = plain.data();
+    zs->avail_in = static_cast<unsigned int>(plain.size());
+    size_t written = 0;
+    while (true) {
+        if (written == out.size()) {
+            out.resize(out.size() * 2u);
+        }
+        unsigned int space = static_cast<unsigned int>(out.size() - written);
+        zs->next_out = out.data() + written;
+        zs->avail_out = space;
+        int rc = mz_deflate(zs, MZ_SYNC_FLUSH);
+        written += (space - zs->avail_out);
+        if (rc != MZ_OK || (zs->avail_in == 0 && zs->avail_out > 0)) {
+            break;
+        }
+    }
+    out.resize(written);
+
+    std::vector<uint8_t> framed;
+    framed.reserve(4u + out.size());
+    AppendBE32(&framed, static_cast<uint32_t>(out.size()));
+    framed.insert(framed.end(), out.begin(), out.end());
+    return framed;
+}
+
+// ============================================================================
+// 1. SOCKS5 Framing & Endpoint Parsing Tests
+// ============================================================================
+void TestSocks5Framing() {
+    Endpoint ep{};
+    std::string err;
+
+    CHECK_TRUE(ParseHostPortSpec("127.0.0.1:1055", 0, &ep, &err));
+    CHECK_EQ(ep.host, std::string("127.0.0.1"));
+    CHECK_EQ(ep.port, 1055);
+
+    CHECK_TRUE(ParseHostPortSpec("  [fd7a:115c:a1e0::42]:1080  ", 0, &ep, &err));
+    CHECK_EQ(ep.host, std::string("fd7a:115c:a1e0::42"));
+    CHECK_EQ(ep.port, 1080);
+
+    CHECK_TRUE(ParseHostPortSpec("100.64.0.10", 5900, &ep, &err));
+    CHECK_EQ(ep.host, std::string("100.64.0.10"));
+    CHECK_EQ(ep.port, 5900);
+
+    CHECK_TRUE(!ParseHostPortSpec("127.0.0.1:0", 0, &ep, &err));
+    CHECK_TRUE(!ParseHostPortSpec("127.0.0.1:65536", 0, &ep, &err));
+    CHECK_TRUE(!ParseHostPortSpec("[::1:1055", 0, &ep, &err));
+
+    // IPv4 ATYP=0x01
+    std::vector<uint8_t> pkt;
+    CHECK_TRUE(BuildSocks5ConnectRequest("100.64.0.10", 5900, &pkt, &err));
+    std::vector<uint8_t> expected_v4 = {0x05, 0x01, 0x00, 0x01, 100, 64, 0, 10, 0x17, 0x0C};
+    CHECK_TRUE(pkt == expected_v4);
+
+    // IPv6 ATYP=0x04
+    CHECK_TRUE(BuildSocks5ConnectRequest("[::1]", 5900, &pkt, &err));
+    CHECK_EQ(pkt.size(), static_cast<size_t>(4 + 16 + 2));
+    CHECK_EQ(pkt[0], 0x05);
+    CHECK_EQ(pkt[3], 0x04);
+    for (size_t i = 4; i < 19; ++i) CHECK_EQ(pkt[i], 0x00);
+    CHECK_EQ(pkt[19], 0x01);
+    CHECK_EQ(pkt[20], 0x17);
+    CHECK_EQ(pkt[21], 0x0C);
+
+    // Domain ATYP=0x03
+    std::string domain = "my-macbook.tailnet.ts.net";
+    CHECK_TRUE(BuildSocks5ConnectRequest(domain, 5900, &pkt, &err));
+    CHECK_EQ(pkt.size(), 4u + 1u + domain.size() + 2u);
+    CHECK_EQ(pkt[3], 0x03);
+    CHECK_EQ(pkt[4], static_cast<uint8_t>(domain.size()));
+    CHECK_EQ(std::string(pkt.begin() + 5, pkt.end() - 2), domain);
+    CHECK_EQ(pkt[pkt.size() - 2], 0x17);
+    CHECK_EQ(pkt[pkt.size() - 1], 0x0C);
+
+    // Reject >255 byte domain
+    std::string huge_domain(256, 'a');
+    CHECK_TRUE(!BuildSocks5ConnectRequest(huge_domain, 5900, &pkt, &err));
+}
+
+// ============================================================================
+// 2. Apple DH (SecurityType 30) & VncAuth (SecurityType 2) Crypto Tests
+// ============================================================================
+void TestCryptoAndAppleDh() {
+    // RFC 1321 MD5 vectors
+    uint8_t md5_out[16];
+    const char* abc = "abc";
+    CHECK_TRUE(Md5Hash(reinterpret_cast<const uint8_t*>(abc), 3, md5_out));
+    CHECK_EQ(BytesToHex(md5_out, 16), std::string("900150983cd24fb0d6963f7d28e17f72"));
+
+    // NIST FIPS-197 AES-128-ECB vector + 128-byte round-trip
+    auto aes_key = HexToBytes("2b7e151628aed2a6abf7158809cf4f3c");
+    auto aes_pt = HexToBytes("3243f6a8885a308d313198a2e0370734");
+    uint8_t aes_ct[16] = {};
+    uint8_t aes_dec[16] = {};
+    CHECK_TRUE(Aes128EcbEncrypt(aes_key.data(), aes_pt.data(), 16, aes_ct));
+    CHECK_EQ(BytesToHex(aes_ct, 16), std::string("3925841d02dc09fbdc118597196a0b32"));
+    CHECK_TRUE(Aes128EcbDecrypt(aes_key.data(), aes_ct, 16, aes_dec));
+    CHECK_EQ(BytesToHex(aes_dec, 16), std::string("3243f6a8885a308d313198a2e0370734"));
+
+    // VncAuth bit-reversal + DES-ECB vectors
+    CHECK_EQ(ReverseByteBits(0x01u), 0x80u);
+    CHECK_EQ(ReverseByteBits(0x80u), 0x01u);
+    CHECK_EQ(ReverseByteBits(0x42u), 0x42u);
+    CHECK_EQ(ReverseByteBits(0x56u), 0x6Au);
+
+    auto ch1 = HexToBytes("318e90d502a379a7b1583c35db772138");
+    uint8_t vnc_resp1[16] = {};
+    CHECK_TRUE(EncryptVncAuthChallenge(ch1.data(), "BBBBBBBB", vnc_resp1));
+    CHECK_EQ(BytesToHex(vnc_resp1, 16), std::string("1d214ef554123712a0dc9bcf003c27f4"));
+
+    auto ch2 = HexToBytes("0123456789abcdefdeadbeefcafebabe");
+    uint8_t vnc_resp2[16] = {};
+    CHECK_TRUE(EncryptVncAuthChallenge(ch2.data(), "VncPass!ExtraIgnoredChars", vnc_resp2));
+    CHECK_EQ(BytesToHex(vnc_resp2, 16), std::string("3dc64e8efd741f85036d585bae43394e"));
+
+    // Apple Diffie-Hellman (SecurityType 30) full 4096-bit Group 16 server<->client round-trip!
+    const auto& prime = GetMacRfc3526Prime4096();
+    CHECK_EQ(prime.size(), static_cast<size_t>(512));
+
+    uint8_t gen_be[2] = {0x00, 0x05};  // g = 5 (exact generator used by macOS screensharingd!)
+    std::vector<uint8_t> server_priv(64, 0xA5u);
+    server_priv[0] = 0x93u;
+    server_priv[63] = 0x37u;
+
+    std::vector<uint8_t> server_pub;
+    CHECK_TRUE(ModExpBigEndian(gen_be, 2, server_priv.data(), server_priv.size(),
+                               prime.data(), 512, &server_pub));
+    CHECK_EQ(server_pub.size(), static_cast<size_t>(512));
+
+    std::vector<uint8_t> dh_packet;
+    std::string err;
+    CHECK_TRUE(BuildAppleDhResponse(5, 512, prime.data(), server_pub.data(),
+                                    "macuser", "AppleScreenShare!2026",
+                                    &dh_packet, &err));
+    CHECK_EQ(dh_packet.size(), static_cast<size_t>(128 + 512));
+
+    // Simulate macOS screensharingd decrypting client's response
+    const uint8_t* enc_creds = dh_packet.data();
+    const uint8_t* client_pub = dh_packet.data() + 128;
+
+    std::vector<uint8_t> server_shared;
+    CHECK_TRUE(ModExpBigEndian(client_pub, 512, server_priv.data(), server_priv.size(),
+                               prime.data(), 512, &server_shared));
+    CHECK_EQ(server_shared.size(), static_cast<size_t>(512));
+
+    uint8_t derived_aes_key[16];
+    CHECK_TRUE(Md5Hash(server_shared.data(), server_shared.size(), derived_aes_key));
+
+    uint8_t decrypted_creds[128] = {};
+    CHECK_TRUE(Aes128EcbDecrypt(derived_aes_key, enc_creds, 128, decrypted_creds));
+
+    std::string got_user(reinterpret_cast<const char*>(decrypted_creds));
+    std::string got_pass(reinterpret_cast<const char*>(decrypted_creds + 64));
+    CHECK_EQ(got_user, std::string("macuser"));
+    CHECK_EQ(got_pass, std::string("AppleScreenShare!2026"));
+
+    // Verify random padding after NUL terminator is populated (not all zeros)
+    bool user_pad_nonzero = false;
+    for (size_t i = got_user.size() + 1; i < 64; ++i) {
+        if (decrypted_creds[i] != 0) user_pad_nonzero = true;
+    }
+    bool pass_pad_nonzero = false;
+    for (size_t i = 64 + got_pass.size() + 1; i < 128; ++i) {
+        if (decrypted_creds[i] != 0) pass_pad_nonzero = true;
+    }
+    CHECK_TRUE(user_pad_nonzero);
+    CHECK_TRUE(pass_pad_nonzero);
+
+    // Reject degenerate server public keys (0, 1, or == prime)
+    std::vector<uint8_t> bad_pub(512, 0u);
+    CHECK_TRUE(!BuildAppleDhResponse(5, 512, prime.data(), bad_pub.data(), "u", "p", &dh_packet, &err));
+    bad_pub.back() = 1u;
+    CHECK_TRUE(!BuildAppleDhResponse(5, 512, prime.data(), bad_pub.data(), "u", "p", &dh_packet, &err));
+    CHECK_TRUE(!BuildAppleDhResponse(5, 512, prime.data(), prime.data(), "u", "p", &dh_packet, &err));
+}
+
+// ============================================================================
+// 3. ZRLE (Solid, Packed Palette, Plain RLE, Palette RLE, Raw), CopyRect & RichCursor
+// ============================================================================
+void TestDecodersAndCursor() {
+    RfbDecoder dec;
+    CHECK_TRUE(dec.ResetSession(140, 130, RfbPixelFormat::Bgrx8888()));
+
+    mz_stream zs{};
+    CHECK_EQ(mz_deflateInit(&zs, MZ_DEFAULT_COMPRESSION), MZ_OK);
+
+    // Frame 1: 4 tiles across a 128x128 ZRLE rect (each tile 64x64) in 32-bit BGRX8888 (3-byte CPIXEL [B,G,R])
+    //   Tile (0,0): subenc 1  -> Solid color (B=0x10, G=0x20, R=0x30)
+    //   Tile (64,0): subenc 2 -> 2-color Packed Palette (checkerboard)
+    //   Tile (0,64): subenc 128 -> Plain RLE (2000 pixels color A + 2096 pixels color B, testing >255 runs!)
+    //   Tile (64,64): subenc 0 -> Raw CPIXEL tile (gradient)
+    std::vector<uint8_t> zrle_uncomp1;
+
+    // Tile (0,0): Solid
+    zrle_uncomp1.push_back(1u);
+    zrle_uncomp1.insert(zrle_uncomp1.end(), {0x10u, 0x20u, 0x30u});
+
+    // Tile (64,0): Packed 2-color palette (1 bit per pixel -> 8 bytes per 64px row)
+    zrle_uncomp1.push_back(2u);
+    zrle_uncomp1.insert(zrle_uncomp1.end(), {0xAAu, 0xBBu, 0xCCu});  // idx 0
+    zrle_uncomp1.insert(zrle_uncomp1.end(), {0x11u, 0x22u, 0x33u});  // idx 1
+    for (int r = 0; r < 64; ++r) {
+        uint8_t pattern = (r % 2 == 0) ? 0xAAu : 0x55u;  // alternating 1,0,1,0...
+        for (int b = 0; b < 8; ++b) zrle_uncomp1.push_back(pattern);
+    }
+
+    // Tile (0,64): Plain RLE (total 64*64 = 4096 pixels: 2000 + 2096)
+    zrle_uncomp1.push_back(128u);
+    auto append_rle_len = [](std::vector<uint8_t>* out, size_t len) {
+        size_t rem = len - 1u;
+        while (rem >= 255u) {
+            out->push_back(255u);
+            rem -= 255u;
+        }
+        out->push_back(static_cast<uint8_t>(rem));
+    };
+    zrle_uncomp1.insert(zrle_uncomp1.end(), {0x01u, 0x02u, 0x03u});
+    append_rle_len(&zrle_uncomp1, 2000u);
+    zrle_uncomp1.insert(zrle_uncomp1.end(), {0xFDu, 0xFEu, 0xFFu});
+    append_rle_len(&zrle_uncomp1, 2096u);
+
+    // Tile (64,64): Raw 64x64 CPIXEL
+    zrle_uncomp1.push_back(0u);
+    for (int r = 0; r < 64; ++r) {
+        for (int c = 0; c < 64; ++c) {
+            zrle_uncomp1.push_back(static_cast<uint8_t>(c));
+            zrle_uncomp1.push_back(static_cast<uint8_t>(r));
+            zrle_uncomp1.push_back(0x7Fu);
+        }
+    }
+
+    auto pkt1 = DeflateSyncFlush(&zs, zrle_uncomp1);
+    MemoryByteReader rdr1(pkt1);
+    DecodeOutcome out1{};
+    std::string err;
+    CHECK_TRUE(dec.DecodeRectangle(0, 0, 128, 128, rfb_encoding::kZRLE, rdr1.Fn(), &out1, nullptr, &err));
+    CHECK_EQ(static_cast<int>(out1), static_cast<int>(DecodeOutcome::PixelRectUpdated));
+
+    auto check_px = [&](uint32_t x, uint32_t y, uint8_t b, uint8_t g, uint8_t r) {
+        const uint8_t* p = dec.PixelsBgra() + (y * dec.StrideBytes()) + x * 4u;
+        CHECK_EQ(p[0], b);
+        CHECK_EQ(p[1], g);
+        CHECK_EQ(p[2], r);
+        CHECK_EQ(p[3], 0xFFu);
+    };
+
+    check_px(0, 0, 0x10u, 0x20u, 0x30u);
+    check_px(63, 63, 0x10u, 0x20u, 0x30u);
+    check_px(64, 0, 0x11u, 0x22u, 0x33u);   // MSB of 0xAA is 1 -> palette[1]
+    check_px(65, 0, 0xAAu, 0xBBu, 0xCCu);   // next bit of 0xAA is 0 -> palette[0]
+    check_px(0, 64, 0x01u, 0x02u, 0x03u);   // Plain RLE run 1
+    check_px(63, 127, 0xFDu, 0xFEu, 0xFFu); // Plain RLE run 2
+    check_px(74, 84, 10u, 20u, 0x7Fu);      // Raw tile (c=10, r=20)
+
+    // Frame 2 on SAME continuous zlib stream: odd-width 13x5 tile testing 4-bit packed palette + Palette RLE!
+    std::vector<uint8_t> zrle_uncomp2;
+    zrle_uncomp2.push_back(131u);  // Palette RLE with 3 colors (131 - 128 = 3)
+    zrle_uncomp2.insert(zrle_uncomp2.end(), {0x40u, 0x50u, 0x60u});  // pal 0
+    zrle_uncomp2.insert(zrle_uncomp2.end(), {0x70u, 0x80u, 0x90u});  // pal 1
+    zrle_uncomp2.insert(zrle_uncomp2.end(), {0xA0u, 0xB0u, 0xC0u});  // pal 2
+    zrle_uncomp2.push_back(0x00u);        // 1 pixel of pal 0
+    zrle_uncomp2.push_back(0x80u | 0x01u); // RLE run of pal 1, length = 60
+    zrle_uncomp2.push_back(59u);
+    zrle_uncomp2.push_back(0x80u | 0x02u); // RLE run of pal 2, length = 4 (total 1 + 60 + 4 = 65 = 13*5)
+    zrle_uncomp2.push_back(3u);
+
+    auto pkt2 = DeflateSyncFlush(&zs, zrle_uncomp2);
+    mz_deflateEnd(&zs);
+
+    MemoryByteReader rdr2(pkt2);
+    CHECK_TRUE(dec.DecodeRectangle(127, 120, 13, 5, rfb_encoding::kZRLE, rdr2.Fn(), &out1, nullptr, &err));
+    check_px(127, 120, 0x40u, 0x50u, 0x60u);
+    check_px(128, 120, 0x70u, 0x80u, 0x90u);
+    check_px(139, 124, 0xA0u, 0xB0u, 0xC0u);
+
+    // CopyRect overlapping downward & rightward scroll test:
+    // Copy 32x32 from (50, 50) -> (58, 58) (overlaps both horizontally and vertically!)
+    uint8_t expected_overlap[32][32][4];
+    for (uint32_t ry = 0; ry < 32; ++ry) {
+        for (uint32_t rx = 0; rx < 32; ++rx) {
+            const uint8_t* sp = dec.PixelsBgra() + (50 + ry) * dec.StrideBytes() + (50 + rx) * 4u;
+            std::memcpy(expected_overlap[ry][rx], sp, 4);
+        }
+    }
+    std::vector<uint8_t> copy_payload;
+    AppendBE16(&copy_payload, 50);
+    AppendBE16(&copy_payload, 50);
+    MemoryByteReader copy_rdr(copy_payload);
+    CHECK_TRUE(dec.DecodeRectangle(58, 58, 32, 32, rfb_encoding::kCopyRect, copy_rdr.Fn(), &out1, nullptr, &err));
+    for (uint32_t ry = 0; ry < 32; ++ry) {
+        for (uint32_t rx = 0; rx < 32; ++rx) {
+            check_px(58 + rx, 58 + ry,
+                     expected_overlap[ry][rx][0],
+                     expected_overlap[ry][rx][1],
+                     expected_overlap[ry][rx][2]);
+        }
+    }
+
+    // 16-bit RGB565 Raw decode test: pure Red (31 << 11 = 0xF800) -> B=0, G=0, R=255
+    dec.SetPixelFormat(RfbPixelFormat::Rgb565());
+    std::vector<uint8_t> raw565 = {0x00u, 0xF8u, 0xE0u, 0x07u, 0x1Fu, 0x00u};  // Red, Green, Blue
+    MemoryByteReader raw565_rdr(raw565);
+    CHECK_TRUE(dec.DecodeRectangle(0, 129, 3, 1, rfb_encoding::kRaw, raw565_rdr.Fn(), &out1, nullptr, &err));
+    check_px(0, 129, 0u, 0u, 255u);
+    check_px(1, 129, 0u, 255u, 0u);
+    check_px(2, 129, 255u, 0u, 0u);
+
+    // RichCursor (-239): blank 0x0 cursor, all-transparent 8x8 cursor, and visible 9x2 cursor
+    dec.SetPixelFormat(RfbPixelFormat::Bgrx8888());
+    CursorState cur{};
+    MemoryByteReader empty_rdr({});
+    CHECK_TRUE(dec.DecodeRectangle(0, 0, 0, 0, rfb_encoding::kCursor, empty_rdr.Fn(), &out1, &cur, &err));
+    CHECK_EQ(static_cast<int>(out1), static_cast<int>(DecodeOutcome::CursorUpdated));
+    CHECK_TRUE(cur.has_server_cursor);
+    CHECK_TRUE(cur.cursor_is_blank);
+
+    std::vector<uint8_t> trans_cur(8 * 8 * 4 + 8, 0u);  // 8x8 pixels + 8 zero mask bytes
+    MemoryByteReader trans_rdr(trans_cur);
+    CHECK_TRUE(dec.DecodeRectangle(2, 3, 8, 8, rfb_encoding::kCursor, trans_rdr.Fn(), &out1, &cur, &err));
+    CHECK_TRUE(cur.cursor_is_blank);
+
+    // 9x2 cursor (mask stride = 2 bytes/row): pixel (0,0) and pixel (8,1) opaque!
+    std::vector<uint8_t> vis_cur(9 * 2 * 4 + 2 * 2, 0u);
+    vis_cur[0] = 0x12u; vis_cur[1] = 0x34u; vis_cur[2] = 0x56u; vis_cur[3] = 0xFFu;
+    size_t idx_8_1 = (1 * 9 + 8) * 4;
+    vis_cur[idx_8_1 + 0] = 0x9Au; vis_cur[idx_8_1 + 1] = 0xBCu; vis_cur[idx_8_1 + 2] = 0xDEu;
+    size_t mask_off = 9 * 2 * 4;
+    vis_cur[mask_off + 0] = 0x80u;  // row 0 col 0
+    vis_cur[mask_off + 3] = 0x80u;  // row 1 col 8 (MSB of 2nd byte in row 1)
+    MemoryByteReader vis_rdr(vis_cur);
+    CHECK_TRUE(dec.DecodeRectangle(1, 1, 9, 2, rfb_encoding::kCursor, vis_rdr.Fn(), &out1, &cur, &err));
+    CHECK_TRUE(!cur.cursor_is_blank);
+    CHECK_EQ(cur.width, 9);
+    CHECK_EQ(cur.height, 2);
+    CHECK_EQ(cur.pixels_bgra[0], 0x12u);
+    CHECK_EQ(cur.pixels_bgra[3], 0xFFu);
+    CHECK_EQ(cur.pixels_bgra[4 + 3], 0x00u);  // pixel (1,0) transparent
+    CHECK_EQ(cur.pixels_bgra[idx_8_1 + 2], 0xDEu);
+    CHECK_EQ(cur.pixels_bgra[idx_8_1 + 3], 0xFFu);
+
+    // Regression: stale 16bpp RGB565 ZRLE raw tile arriving right after SetPixelFormat(32bpp)
+    // must NOT fail with "Truncated ZRLE raw tile" — decoder falls back to prev_format_ gracefully.
+    {
+        RfbDecoder tdec;
+        CHECK_TRUE(tdec.ResetSession(4, 4, RfbPixelFormat::Rgb565()));
+        tdec.SetPixelFormat(RfbPixelFormat::Bgrx8888());
+
+        mz_stream zt{};
+        CHECK_EQ(mz_deflateInit(&zt, MZ_DEFAULT_COMPRESSION), MZ_OK);
+
+        // 4x4 raw tile in 16bpp RGB565 (1 + 16*2 = 33 bytes, whereas 32bpp CPIXEL expects 1 + 16*3 = 49 bytes)
+        std::vector<uint8_t> stale_tile;
+        stale_tile.push_back(0u);  // raw subencoding
+        for (int i = 0; i < 16; ++i) {
+            stale_tile.push_back(0x00u);
+            stale_tile.push_back(0xF8u);  // pure red in RGB565 LE (0xF800)
+        }
+        auto pkt_stale = DeflateSyncFlush(&zt, stale_tile);
+        MemoryByteReader r_stale(pkt_stale);
+        CHECK_TRUE(tdec.DecodeRectangle(0, 0, 4, 4, rfb_encoding::kZRLE, r_stale.Fn(), &out1, nullptr, &err));
+        CHECK_EQ(tdec.PixelsBgra()[2], 0xFFu);  // Red channel decoded accurately from 16bpp stale frame
+
+        // Subsequent 32bpp CPIXEL raw tile decodes in the new 32bpp format and clears grace window
+        std::vector<uint8_t> fresh_tile;
+        fresh_tile.push_back(0u);
+        for (int i = 0; i < 16; ++i) {
+            fresh_tile.push_back(0xCCu);  // B
+            fresh_tile.push_back(0xBBu);  // G
+            fresh_tile.push_back(0xAAu);  // R
+        }
+        auto pkt_fresh = DeflateSyncFlush(&zt, fresh_tile);
+        mz_deflateEnd(&zt);
+        MemoryByteReader r_fresh(pkt_fresh);
+        CHECK_TRUE(tdec.DecodeRectangle(0, 0, 4, 4, rfb_encoding::kZRLE, r_fresh.Fn(), &out1, nullptr, &err));
+        CHECK_EQ(tdec.PixelsBgra()[0], 0xCCu);
+        CHECK_EQ(tdec.PixelsBgra()[1], 0xBBu);
+        CHECK_EQ(tdec.PixelsBgra()[2], 0xAAu);
+    }
+}
+
+// ============================================================================
+// 4. Adaptive Quality & 6ms Pointer Rate-Limiter Transitions
+// ============================================================================
+void TestAdaptiveQualityTransitions() {
+    using Clock = AdaptiveQualityController::Clock;
+    AdaptiveQualityController ctrl(QualityMode::Adaptive);
+    auto t0 = Clock::now();
+
+    // Idle start -> 32bpp BGRX8888
+    auto d0 = ctrl.PeekDecision(t0, 32);
+    CHECK_EQ(d0.target_bpp, 32);
+    CHECK_TRUE(!d0.format_changed);
+
+    // First pointer event sends immediately (0ms delay), sub-6ms pure moves coalesce
+    auto p1 = ctrl.OnPointerInput(t0, 100, 100, 0);
+    CHECK_TRUE(p1.has_value());
+    auto p2 = ctrl.OnPointerInput(t0 + std::chrono::milliseconds(2), 120, 110, 0);
+    CHECK_TRUE(!p2.has_value());
+    auto p3 = ctrl.OnPointerInput(t0 + std::chrono::milliseconds(4), 140, 120, 0);
+    CHECK_TRUE(!p3.has_value());
+    CHECK_TRUE(ctrl.HasPendingPointer());
+
+    // Pure hover moves (button_mask == 0) stay 32bpp so SetPixelFormat doesn't churn on cursor hover
+    auto d_hover = ctrl.PeekDecision(t0 + std::chrono::milliseconds(4), 32);
+    CHECK_EQ(d_hover.target_bpp, 32);
+    CHECK_TRUE(!d_hover.format_changed);
+
+    // At +6ms, FlushPendingPointer emits the latest coalesced coordinate (140, 120)
+    auto flushed = ctrl.FlushPendingPointer(t0 + std::chrono::milliseconds(6));
+    CHECK_TRUE(flushed.has_value());
+    CHECK_EQ(flushed->x, 140);
+    CHECK_EQ(flushed->y, 120);
+
+    // Button press ALWAYS bypasses 6ms rate-limiting immediately!
+    auto click = ctrl.OnPointerInput(t0 + std::chrono::milliseconds(7), 140, 120, rfb_button::kLeft);
+    CHECK_TRUE(click.has_value());
+    CHECK_EQ(click->button_mask, rfb_button::kLeft);
+
+    // Active drag movement (button_mask != 0) switches to 16bpp RGB565!
+    auto drag = ctrl.OnPointerInput(t0 + std::chrono::milliseconds(14), 180, 150, rfb_button::kLeft);
+    CHECK_TRUE(drag.has_value());
+    auto d_burst = ctrl.PeekDecision(t0 + std::chrono::milliseconds(14), 32);
+    CHECK_EQ(d_burst.target_bpp, 16);
+    CHECK_TRUE(d_burst.format_changed);
+    ctrl.CommitAppliedFormat(16, false);
+
+    // At +240ms after last burst activity (t0 + 14ms + 240ms = t0 + 254ms): still 16bpp
+    auto d_hold = ctrl.PeekDecision(t0 + std::chrono::milliseconds(254), 16);
+    CHECK_EQ(d_hold.target_bpp, 16);
+
+    // At >= 250ms idle (t0 + 14ms + 251ms = t0 + 265ms): switches back to 32bpp + full refresh!
+    auto d_sharp = ctrl.PeekDecision(t0 + std::chrono::milliseconds(265), 16);
+    CHECK_EQ(d_sharp.target_bpp, 32);
+    CHECK_TRUE(d_sharp.format_changed);
+    CHECK_TRUE(d_sharp.request_full_refresh);
+    ctrl.CommitAppliedFormat(32, true);
+
+    // Wheel scroll must NOT churn SetPixelFormat (stays 32bpp so CopyRect+ZRLE streams smoothly)
+    // and paces multi-step scroll smoothly at 12ms intervals with instant direction reversal.
+    auto tw = t0 + std::chrono::milliseconds(500);
+    auto w1 = ctrl.OnWheelInput(tw, 300, 200, 3, 0, 0);
+    CHECK_TRUE(w1.has_value());
+    CHECK_EQ(w1->dv, 1);
+    CHECK_EQ(w1->dh, 0);
+    CHECK_TRUE(ctrl.HasPendingWheel());
+    CHECK_EQ(ctrl.PeekDecision(tw + std::chrono::milliseconds(10), 32).target_bpp, 32);
+
+    // Before 12ms elapses, FlushPendingWheel waits
+    CHECK_TRUE(!ctrl.FlushPendingWheel(tw + std::chrono::milliseconds(6)).has_value());
+    // At +12ms and +24ms, remaining 2 steps flush one at a time
+    auto w2 = ctrl.FlushPendingWheel(tw + std::chrono::milliseconds(12));
+    CHECK_TRUE(w2.has_value());
+    CHECK_EQ(w2->dv, 1);
+    auto w3 = ctrl.FlushPendingWheel(tw + std::chrono::milliseconds(24));
+    CHECK_TRUE(w3.has_value());
+    CHECK_EQ(w3->dv, 1);
+    CHECK_TRUE(!ctrl.HasPendingWheel());
+
+    // Direction reversal cancels queued opposite-direction steps immediately
+    auto w_up = ctrl.OnWheelInput(tw + std::chrono::milliseconds(50), 300, 200, 5, 0, 0);
+    CHECK_TRUE(w_up.has_value());
+    CHECK_EQ(w_up->dv, 1);
+    auto w_rev = ctrl.OnWheelInput(tw + std::chrono::milliseconds(55), 300, 200, -1, 0, 0);
+    CHECK_TRUE(!w_rev.has_value());  // paced inside 12ms window
+    auto w_rev_flush = ctrl.FlushPendingWheel(tw + std::chrono::milliseconds(62));
+    CHECK_TRUE(w_rev_flush.has_value());
+    CHECK_EQ(w_rev_flush->dv, -1);
+    CHECK_TRUE(!ctrl.HasPendingWheel());
+
+    // ScrollWheelAccumulator: fine precision touchpad deltas, notched wheels, reversal & idle reset
+    ScrollWheelAccumulator acc;
+    CHECK_EQ(acc.Accumulate(20, 1000), 0);
+    CHECK_EQ(acc.Accumulate(20, 1010), 1);    // 40 -> 1 fine step immediately
+    CHECK_EQ(acc.Accumulate(120, 1020), 3);   // standard 120 detent -> 3 fine steps
+    CHECK_EQ(acc.Accumulate(30, 1030), 0);
+    CHECK_EQ(acc.remainder(), 30);
+    // Direction reversal drops +30 remainder instead of eating -40
+    CHECK_EQ(acc.Accumulate(-40, 1040), -1);
+    CHECK_EQ(acc.remainder(), 0);
+    // Idle gap >= 250ms clears stale remainder
+    CHECK_EQ(acc.Accumulate(30, 1050), 0);
+    CHECK_EQ(acc.Accumulate(20, 1310), 0);
+    CHECK_EQ(acc.remainder(), 20);
+
+    // Explicit Sharp / Turbo overrides
+    ctrl.SetQualityMode(QualityMode::Turbo, tw + std::chrono::milliseconds(300));
+    CHECK_EQ(ctrl.PeekDecision(tw + std::chrono::milliseconds(1000), 32).target_bpp, 16);
+    ctrl.SetQualityMode(QualityMode::Sharp, tw + std::chrono::milliseconds(1100));
+    CHECK_EQ(ctrl.PeekDecision(tw + std::chrono::milliseconds(1100), 16).target_bpp, 32);
+
+    // RTT & FPS telemetry check
+    auto tf = tw + std::chrono::milliseconds(2000);
+    ctrl.OnUpdateRequestSent(tf, false);
+    ctrl.OnUpdateCompleted(tf + std::chrono::milliseconds(14));
+    CHECK_TRUE(ctrl.GetRttMs() >= 13.5 && ctrl.GetRttMs() <= 14.5);
+    CHECK_EQ(ctrl.GetFramesReceived(), static_cast<uint64_t>(1));
+}
+
+// ============================================================================
+// 5. End-to-End Mock RFB 003.889 + SOCKS5 Proxy Session Integration Test
+// ============================================================================
+#ifndef _WIN32
+bool RecvAllPosix(int fd, void* dst, size_t len) {
+    auto* p = static_cast<uint8_t*>(dst);
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = ::recv(fd, p + got, len - got, 0);
+        if (n <= 0) return false;
+        got += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool SendAllPosix(int fd, const void* src, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(src);
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = ::send(fd, p + sent, len - sent, 0);
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+int CreateLoopbackListener(uint16_t* out_port) {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(fd, 4) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    socklen_t alen = sizeof(addr);
+    ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &alen);
+    *out_port = ntohs(addr.sin_port);
+    return fd;
+}
+
+void TestEndToEndRfbSessionOverSocks5() {
+    uint16_t rfb_port = 0;
+    uint16_t socks_port = 0;
+    int rfb_listen = CreateLoopbackListener(&rfb_port);
+    int socks_listen = CreateLoopbackListener(&socks_port);
+    CHECK_TRUE(rfb_listen >= 0 && socks_listen >= 0);
+
+    std::atomic<bool> auth_verified_on_server{false};
+    std::mutex srv_clip_mtx;
+    std::string server_received_cut_text;
+    std::atomic<bool> copyrect_first_on_wire{false};
+    std::atomic<bool> pipelined_fbur_before_payload{false};
+
+    // Mock Tailscale SOCKS5 server forwarding to mock screensharingd
+    std::thread socks_thread([&]() {
+        int client_fd = ::accept(socks_listen, nullptr, nullptr);
+        if (client_fd < 0) return;
+        uint8_t greet[3];
+        if (!RecvAllPosix(client_fd, greet, 3)) { ::close(client_fd); return; }
+        uint8_t greet_ok[2] = {0x05, 0x00};
+        SendAllPosix(client_fd, greet_ok, 2);
+
+        uint8_t req_hdr[4];
+        if (!RecvAllPosix(client_fd, req_hdr, 4)) { ::close(client_fd); return; }
+        if (req_hdr[3] == 0x01) {
+            uint8_t rest[6];
+            RecvAllPosix(client_fd, rest, 6);
+        } else if (req_hdr[3] == 0x03) {
+            uint8_t dlen = 0;
+            RecvAllPosix(client_fd, &dlen, 1);
+            std::vector<uint8_t> rest(dlen + 2);
+            RecvAllPosix(client_fd, rest.data(), rest.size());
+        }
+
+        int upstream = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        dst.sin_port = htons(rfb_port);
+        if (::connect(upstream, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) != 0) {
+            ::close(upstream);
+            ::close(client_fd);
+            return;
+        }
+
+        // Reply with ATYP=0x01 success
+        uint8_t rep[10] = {0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x17, 0x0C};
+        SendAllPosix(client_fd, rep, 10);
+
+        std::thread t_up([client_fd, upstream]() {
+            uint8_t buf[4096];
+            while (true) {
+                ssize_t n = ::recv(client_fd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                if (!SendAllPosix(upstream, buf, static_cast<size_t>(n))) break;
+            }
+            ::shutdown(upstream, SHUT_RDWR);
+        });
+        uint8_t buf[4096];
+        while (true) {
+            ssize_t n = ::recv(upstream, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            if (!SendAllPosix(client_fd, buf, static_cast<size_t>(n))) break;
+        }
+        ::shutdown(client_fd, SHUT_RDWR);
+        t_up.join();
+        ::close(upstream);
+        ::close(client_fd);
+    });
+
+    // Mock macOS screensharingd (RFB 003.889 + SecurityType 30 + ZRLE frame)
+    std::thread rfb_thread([&]() {
+        int cfd = ::accept(rfb_listen, nullptr, nullptr);
+        if (cfd < 0) return;
+
+        SendAllPosix(cfd, "RFB 003.889\n", 12);
+        char client_ver[12];
+        if (!RecvAllPosix(cfd, client_ver, 12)) { ::close(cfd); return; }
+
+        // Exact security list from this Mac: [5, 30, 33, 36, 2, 35]
+        uint8_t sec_list[6] = {5, 30, 33, 36, 2, 35};
+        SendAllPosix(cfd, sec_list, sizeof(sec_list));
+
+        uint8_t chosen = 0;
+        if (!RecvAllPosix(cfd, &chosen, 1) || chosen != 30) { ::close(cfd); return; }
+
+        // Send 1024-bit (128-byte) fast DH group for integration test speed
+        const auto& p4096 = GetMacRfc3526Prime4096();
+        uint16_t key_sz = 512;
+        std::vector<uint8_t> srv_priv(32, 0x42u);
+        uint8_t gen_be[2] = {0x00, 0x05};
+        std::vector<uint8_t> srv_pub;
+        ModExpBigEndian(gen_be, 2, srv_priv.data(), srv_priv.size(), p4096.data(), key_sz, &srv_pub);
+
+        std::vector<uint8_t> dh_challenge;
+        AppendBE16(&dh_challenge, 5);
+        AppendBE16(&dh_challenge, key_sz);
+        dh_challenge.insert(dh_challenge.end(), p4096.begin(), p4096.end());
+        dh_challenge.insert(dh_challenge.end(), srv_pub.begin(), srv_pub.end());
+        SendAllPosix(cfd, dh_challenge.data(), dh_challenge.size());
+
+        std::vector<uint8_t> dh_reply(128 + key_sz);
+        if (!RecvAllPosix(cfd, dh_reply.data(), dh_reply.size())) { ::close(cfd); return; }
+
+        std::vector<uint8_t> shared;
+        ModExpBigEndian(dh_reply.data() + 128, key_sz, srv_priv.data(), srv_priv.size(),
+                        p4096.data(), key_sz, &shared);
+        uint8_t md5_key[16];
+        Md5Hash(shared.data(), shared.size(), md5_key);
+        uint8_t plain[128];
+        Aes128EcbDecrypt(md5_key, dh_reply.data(), 128, plain);
+        if (std::strcmp(reinterpret_cast<char*>(plain), "macuser") == 0 &&
+            std::strcmp(reinterpret_cast<char*>(plain + 64), "macpass") == 0) {
+            auth_verified_on_server.store(true);
+        }
+
+        uint8_t auth_ok[4] = {0, 0, 0, 0};
+        SendAllPosix(cfd, auth_ok, 4);
+
+        uint8_t client_init = 0;
+        RecvAllPosix(cfd, &client_init, 1);
+
+        // ServerInit: 64x40 desktop named "MacBook-Air"
+        std::vector<uint8_t> sinit(24, 0u);
+        sinit[0] = 0; sinit[1] = 64;
+        sinit[2] = 0; sinit[3] = 40;
+        RfbPixelFormat::Bgrx8888().Serialize(sinit.data() + 4);
+        std::string name = "MacBook-Air";
+        sinit[23] = static_cast<uint8_t>(name.size());
+        sinit.insert(sinit.end(), name.begin(), name.end());
+        SendAllPosix(cfd, sinit.data(), sinit.size());
+
+        // Drain SetEncodings + SetPixelFormat + FramebufferUpdateRequest, then send 1 ZRLE solid frame!
+        while (true) {
+            uint8_t cmsg = 0;
+            if (!RecvAllPosix(cfd, &cmsg, 1)) break;
+            if (cmsg == 0) {
+                uint8_t rest[19];
+                if (!RecvAllPosix(cfd, rest, 19)) break;
+            } else if (cmsg == 2) {
+                uint8_t hdr[3];
+                if (!RecvAllPosix(cfd, hdr, 3)) break;
+                uint16_t nenc = static_cast<uint16_t>((hdr[1] << 8) | hdr[2]);
+                std::vector<uint8_t> encs(nenc * 4u);
+                if (!RecvAllPosix(cfd, encs.data(), encs.size())) break;
+                if (nenc >= 2) {
+                    auto read_be32 = [](const uint8_t* p) -> int32_t {
+                        return static_cast<int32_t>(
+                            (static_cast<uint32_t>(p[0]) << 24) |
+                            (static_cast<uint32_t>(p[1]) << 16) |
+                            (static_cast<uint32_t>(p[2]) << 8) |
+                            static_cast<uint32_t>(p[3]));
+                    };
+                    if (read_be32(encs.data()) == rfb_encoding::kCopyRect &&
+                        read_be32(encs.data() + 4) == rfb_encoding::kZRLE) {
+                        copyrect_first_on_wire.store(true);
+                    }
+                }
+            } else if (cmsg == 3) {
+                uint8_t rest[9];
+                if (!RecvAllPosix(cfd, rest, 9)) break;
+                if (rest[0] == 0) {
+                    // Non-incremental request -> send 4-byte FramebufferUpdate header FIRST
+                    // and verify the client immediately pipelines the next incremental FBUR
+                    // before the rectangle payload even finishes streaming!
+                    uint8_t fbu_hdr[4] = {0u, 0u, 0u, 1u};  // FramebufferUpdate, 1 rect
+                    if (!SendAllPosix(cfd, fbu_hdr, sizeof(fbu_hdr))) break;
+
+                    uint8_t pipe_req[10];
+                    if (!RecvAllPosix(cfd, pipe_req, sizeof(pipe_req))) break;
+                    if (pipe_req[0] == 3u && pipe_req[1] == 1u) {
+                        pipelined_fbur_before_payload.store(true);
+                    }
+
+                    mz_stream zs{};
+                    mz_deflateInit(&zs, MZ_DEFAULT_COMPRESSION);
+                    std::vector<uint8_t> tile = {1u, 0x33u, 0x66u, 0x99u};
+                    auto comp = DeflateSyncFlush(&zs, tile);
+                    mz_deflateEnd(&zs);
+
+                    std::vector<uint8_t> rect_body;
+                    AppendBE16(&rect_body, 0);
+                    AppendBE16(&rect_body, 0);
+                    AppendBE16(&rect_body, 64);
+                    AppendBE16(&rect_body, 40);
+                    AppendBE32(&rect_body, static_cast<uint32_t>(rfb_encoding::kZRLE));
+                    rect_body.insert(rect_body.end(), comp.begin(), comp.end());
+                    SendAllPosix(cfd, rect_body.data(), rect_body.size());
+                }
+            } else if (cmsg == 6) {
+                // ClientCutText (3 padding bytes + BE32 length + text)
+                uint8_t hdr[7];
+                if (!RecvAllPosix(cfd, hdr, 7)) break;
+                uint32_t clen = (static_cast<uint32_t>(hdr[3]) << 24) |
+                                (static_cast<uint32_t>(hdr[4]) << 16) |
+                                (static_cast<uint32_t>(hdr[5]) << 8) |
+                                static_cast<uint32_t>(hdr[6]);
+                std::string got_cut(clen, '\0');
+                if (clen > 0 && !RecvAllPosix(cfd, &got_cut[0], clen)) break;
+                {
+                    std::lock_guard<std::mutex> lk(srv_clip_mtx);
+                    server_received_cut_text = got_cut;
+                }
+                // Respond with ServerCutText (UTF-8 Korean text)
+                const std::string reply_cut = "맥북 클립보드\n두번째 줄";
+                std::vector<uint8_t> scut(8u + reply_cut.size(), 0u);
+                scut[0] = 3u;
+                scut[4] = static_cast<uint8_t>((reply_cut.size() >> 24) & 0xFFu);
+                scut[5] = static_cast<uint8_t>((reply_cut.size() >> 16) & 0xFFu);
+                scut[6] = static_cast<uint8_t>((reply_cut.size() >> 8) & 0xFFu);
+                scut[7] = static_cast<uint8_t>(reply_cut.size() & 0xFFu);
+                std::memcpy(scut.data() + 8, reply_cut.data(), reply_cut.size());
+                SendAllPosix(cfd, scut.data(), scut.size());
+            } else {
+                break;
+            }
+        }
+        ::close(cfd);
+    });
+
+    std::mutex cv_mtx;
+    std::condition_variable cv;
+    bool got_frame = false;
+    bool got_server_clip = false;
+    std::string client_received_cut_text;
+    std::string connected_name;
+    std::string seen_banner;
+
+    auto session = RfbSession::Create();
+    ConnectionConfig cfg{};
+    cfg.host = "my-macbook.tailnet";
+    cfg.port = rfb_port;
+    cfg.socks5_proxy = "127.0.0.1:" + std::to_string(socks_port);
+    cfg.initial_quality = QualityMode::Adaptive;
+
+    SessionCallbacks cbs{};
+    cbs.on_auth_required = [&](const AuthRequest& req) -> AuthCredentials {
+        seen_banner = req.server_banner;
+        AuthCredentials c{};
+        c.username = "macuser";
+        c.password = "macpass";
+        return c;
+    };
+    cbs.on_connected = [&](uint32_t, uint32_t, const std::string& dname) {
+        connected_name = dname;
+    };
+    cbs.on_frame_updated = [&](uint64_t gen) {
+        if (gen >= 1) {
+            std::lock_guard<std::mutex> lk(cv_mtx);
+            got_frame = true;
+            cv.notify_all();
+        }
+    };
+    cbs.on_server_cut_text = [&](const std::string& text) {
+        std::lock_guard<std::mutex> lk(cv_mtx);
+        client_received_cut_text = text;
+        got_server_clip = true;
+        cv.notify_all();
+    };
+
+    CHECK_TRUE(session->Start(cfg, cbs));
+    {
+        std::unique_lock<std::mutex> lk(cv_mtx);
+        cv.wait_for(lk, std::chrono::seconds(5), [&]() { return got_frame; });
+    }
+    CHECK_TRUE(got_frame);
+    CHECK_TRUE(auth_verified_on_server.load());
+    CHECK_TRUE(copyrect_first_on_wire.load());
+    CHECK_TRUE(pipelined_fbur_before_payload.load());
+    CHECK_EQ(seen_banner, std::string("RFB 003.889"));
+    CHECK_EQ(connected_name, std::string("MacBook-Air"));
+
+    {
+        std::vector<Rect> dirty;
+        bool resized = false;
+        auto lock = session->LockFramebuffer(&dirty, &resized);
+        CHECK_EQ(lock.width, 64u);
+        CHECK_EQ(lock.height, 40u);
+        CHECK_TRUE(resized);
+        CHECK_TRUE(!dirty.empty());
+        CHECK_EQ(lock.pixels_bgra[0], 0x33u);
+        CHECK_EQ(lock.pixels_bgra[1], 0x66u);
+        CHECK_EQ(lock.pixels_bgra[2], 0x99u);
+        CHECK_EQ(lock.pixels_bgra[3], 0xFFu);
+    }
+
+    auto stats = session->GetStats();
+    CHECK_EQ(stats.fb_width, 64u);
+    CHECK_EQ(stats.fb_height, 40u);
+    CHECK_TRUE(stats.frames_received >= 1u);
+
+    // Bidirectional UTF-8 clipboard exchange (ClientCutText -> ServerCutText)
+    session->SendClientCutText("안녕 Windows\nLine 2");
+    {
+        std::unique_lock<std::mutex> lk(cv_mtx);
+        cv.wait_for(lk, std::chrono::seconds(5), [&]() { return got_server_clip; });
+    }
+    CHECK_TRUE(got_server_clip);
+    {
+        std::lock_guard<std::mutex> lk(srv_clip_mtx);
+        CHECK_EQ(server_received_cut_text, std::string("안녕 Windows\nLine 2"));
+    }
+    CHECK_EQ(client_received_cut_text, std::string("맥북 클립보드\n두번째 줄"));
+
+    session->Stop();
+    ::close(rfb_listen);
+    ::close(socks_listen);
+    rfb_thread.join();
+    socks_thread.join();
+}
+#endif
+
+// ============================================================================
+// 6. KeyMapEngine (Ctrl<->Cmd Swap, Hangul/Right-Alt Toggle, CapsLock) & Clipboard Text
+// ============================================================================
+void TestKeyMapClipboardAndCliOptions() {
+    KeyMapEngine km;
+    CHECK_TRUE(km.swap_ctrl_cmd());
+
+    const KeyModifierState no_mods{};
+    KeyModifierState ctrl_mods{};
+    ctrl_mods.ctrl = true;
+    KeyModifierState win_mods{};
+    win_mods.win = true;
+    KeyModifierState shift_mods{};
+    shift_mods.shift = true;
+    KeyModifierState alt_mods{};
+    alt_mods.alt = true;
+
+    // 1. Default Ctrl <-> Command swap ON
+    auto ctrl_down = km.ProcessKeyDown(win_vk::kControl, 0x1D, false, false, false, ctrl_mods, 0, 1000);
+    CHECK_EQ(ctrl_down.size(), static_cast<size_t>(1));
+    CHECK_EQ(ctrl_down[0].keysym, rfb_keysym::kMetaL);
+    CHECK_TRUE(ctrl_down[0].down);
+    CHECK_TRUE(km.IsRemotePasteShortcut('V', ctrl_mods));
+    CHECK_TRUE(!km.IsRemotePasteShortcut('V', win_mods));
+
+    // Toggling swap_ctrl_cmd mid-hold must still release the exact keysym pressed (kMetaL)
+    km.SetSwapCtrlCmd(false);
+    auto ctrl_up = km.ProcessKeyUp(win_vk::kControl, 0x1D, false, false, no_mods, 0, 1050);
+    CHECK_EQ(ctrl_up.size(), static_cast<size_t>(1));
+    CHECK_EQ(ctrl_up[0].keysym, rfb_keysym::kMetaL);
+    CHECK_TRUE(!ctrl_up[0].down);
+
+    // 2. Swap OFF: Ctrl -> ControlL, Win -> MetaL
+    auto raw_ctrl = km.ProcessKeyDown(win_vk::kControl, 0x1D, false, false, false, ctrl_mods, 0, 1100);
+    CHECK_EQ(raw_ctrl.size(), static_cast<size_t>(1));
+    CHECK_EQ(raw_ctrl[0].keysym, rfb_keysym::kControlL);
+    km.ProcessKeyUp(win_vk::kControl, 0x1D, false, false, no_mods, 0, 1120);
+
+    auto raw_win = km.ProcessKeyDown(win_vk::kLWin, 0x5B, true, false, false, win_mods, 0, 1130);
+    CHECK_EQ(raw_win.size(), static_cast<size_t>(1));
+    CHECK_EQ(raw_win[0].keysym, rfb_keysym::kMetaL);
+    CHECK_TRUE(km.IsRemotePasteShortcut('V', win_mods));
+    CHECK_TRUE(!km.IsRemotePasteShortcut('V', ctrl_mods));
+    km.ProcessKeyUp(win_vk::kLWin, 0x5B, true, false, no_mods, 0, 1150);
+
+    km.SetSwapCtrlCmd(true);
+    auto swapped_win = km.ProcessKeyDown(win_vk::kLWin, 0x5B, true, false, false, win_mods, 0, 1160);
+    CHECK_EQ(swapped_win.size(), static_cast<size_t>(1));
+    CHECK_EQ(swapped_win[0].keysym, rfb_keysym::kControlL);
+    km.ProcessKeyUp(win_vk::kLWin, 0x5B, true, false, no_mods, 0, 1170);
+
+    // 3. VK_HANGUL (0x15) sends atomic Control_L + Space regardless of Ctrl<->Cmd swap
+    auto han_down = km.ProcessKeyDown(win_vk::kHangul, 0xF2, false, false, false, no_mods, 0, 2000);
+    CHECK_EQ(han_down.size(), static_cast<size_t>(4));
+    CHECK_EQ(han_down[0].keysym, rfb_keysym::kControlL);
+    CHECK_TRUE(han_down[0].down);
+    CHECK_EQ(han_down[1].keysym, 0x0020u);
+    CHECK_TRUE(han_down[1].down);
+    CHECK_EQ(han_down[2].keysym, 0x0020u);
+    CHECK_TRUE(!han_down[2].down);
+    CHECK_EQ(han_down[3].keysym, rfb_keysym::kControlL);
+    CHECK_TRUE(!han_down[3].down);
+
+    // Key-repeat and <120ms debounce are ignored
+    CHECK_TRUE(km.ProcessKeyDown(win_vk::kHangul, 0xF2, false, true, false, no_mods, 0, 2050).empty());
+    CHECK_TRUE(km.ProcessKeyDown(win_vk::kHangul, 0xF2, false, false, false, no_mods, 0, 2080).empty());
+    CHECK_TRUE(km.ProcessKeyUp(win_vk::kHangul, 0xF2, false, false, no_mods, 0, 2090).empty());
+
+    // After 120ms debounce, Hangul toggles again
+    auto han_again = km.ProcessKeyDown(win_vk::kHangul, 0xF2, false, false, false, no_mods, 0, 2200);
+    CHECK_EQ(han_again.size(), static_cast<size_t>(4));
+
+    // 4. VK_HANJA (0x19) sends atomic Option_L + Return
+    auto hanja = km.ProcessKeyDown(win_vk::kHanja, 0xF1, false, false, false, no_mods, 0, 2400);
+    CHECK_EQ(hanja.size(), static_cast<size_t>(4));
+    CHECK_EQ(hanja[0].keysym, rfb_keysym::kAltL);
+    CHECK_EQ(hanja[1].keysym, rfb_keysym::kReturn);
+
+    // 5. Bare Right Alt tap triggers Option_R release + Control_L + Space toggle
+    auto ralt_down = km.ProcessKeyDown(win_vk::kMenu, 0x38, true, false, false, alt_mods, 0, 3000);
+    CHECK_EQ(ralt_down.size(), static_cast<size_t>(1));
+    CHECK_EQ(ralt_down[0].keysym, rfb_keysym::kAltR);
+    CHECK_TRUE(ralt_down[0].down);
+
+    auto ralt_up = km.ProcessKeyUp(win_vk::kMenu, 0x38, true, false, no_mods, 0, 3120);
+    CHECK_EQ(ralt_up.size(), static_cast<size_t>(5));
+    CHECK_EQ(ralt_up[0].keysym, rfb_keysym::kAltR);
+    CHECK_TRUE(!ralt_up[0].down);
+    CHECK_EQ(ralt_up[1].keysym, rfb_keysym::kControlL);
+    CHECK_EQ(ralt_up[2].keysym, 0x0020u);
+
+    // 6. Chorded Right Alt + Left Arrow must NOT trigger language toggle
+    km.ProcessKeyDown(win_vk::kMenu, 0x38, true, false, false, alt_mods, 0, 4000);
+    auto left_step = km.ProcessKeyDown(win_vk::kLeft, 0x4B, true, false, false, alt_mods, 0, 4050);
+    CHECK_EQ(left_step.size(), static_cast<size_t>(1));
+    CHECK_EQ(left_step[0].keysym, rfb_keysym::kLeft);
+    km.ProcessKeyUp(win_vk::kLeft, 0x4B, true, false, alt_mods, 0, 4080);
+    auto ralt_chord_up = km.ProcessKeyUp(win_vk::kMenu, 0x38, true, false, no_mods, 0, 4100);
+    CHECK_EQ(ralt_chord_up.size(), static_cast<size_t>(1));
+    CHECK_EQ(ralt_chord_up[0].keysym, rfb_keysym::kAltR);
+
+    // 7. Right Alt cancelled by mouse click or held > 450ms must NOT toggle language
+    km.ProcessKeyDown(win_vk::kMenu, 0x38, true, false, false, alt_mods, 0, 5000);
+    km.CancelPendingTap();
+    auto ralt_cancelled = km.ProcessKeyUp(win_vk::kMenu, 0x38, true, false, no_mods, 0, 5050);
+    CHECK_EQ(ralt_cancelled.size(), static_cast<size_t>(1));
+
+    km.ProcessKeyDown(win_vk::kMenu, 0x38, true, false, false, alt_mods, 0, 6000);
+    auto ralt_long = km.ProcessKeyUp(win_vk::kMenu, 0x38, true, false, no_mods, 0, 6600);
+    CHECK_EQ(ralt_long.size(), static_cast<size_t>(1));
+
+    // 8. Letters follow physical Shift only (lowercase without Shift, uppercase with Shift)
+    auto r_lower = km.ProcessKeyDown('R', 0x13, false, false, false, no_mods, 0, 7000);
+    CHECK_EQ(r_lower[0].keysym, static_cast<uint32_t>('r'));
+    km.ProcessKeyUp('R', 0x13, false, false, no_mods, 0, 7020);
+    auto r_upper = km.ProcessKeyDown('R', 0x13, false, false, false, shift_mods, 0, 7050);
+    CHECK_EQ(r_upper[0].keysym, static_cast<uint32_t>('R'));
+    km.ProcessKeyUp('R', 0x13, false, false, shift_mods, 0, 7070);
+
+    // 9. Clipboard line ending normalization helpers
+    CHECK_EQ(NormalizeLineEndingsToLf("a\r\nb\rc\nd"), std::string("a\nb\nc\nd"));
+    CHECK_EQ(NormalizeLineEndingsToCrlf("a\nb\r\nc\rd"), std::string("a\r\nb\r\nc\r\nd"));
+    CHECK_EQ(NormalizeLineEndingsToLf("한글\r\n테스트"), std::string("한글\n테스트"));
+    CHECK_EQ(NormalizeLineEndingsToCrlf("한글\n테스트"), std::string("한글\r\n테스트"));
+
+    // 10. UiPrefs & CLI flags for swap_ctrl_cmd & built-in Turbo + Neural defaults
+    ConnectionConfig default_conn{};
+    CHECK_TRUE(default_conn.initial_quality == QualityMode::Turbo);
+
+    UiPrefs prefs{};
+    CHECK_TRUE(prefs.swap_ctrl_cmd);
+    CHECK_TRUE(prefs.quality_mode == QualityMode::Turbo);
+    CHECK_TRUE(prefs.frame_gen_mode == FrameGenMode::Neural);
+    prefs.swap_ctrl_cmd = false;
+    std::string serialized = SerializeUiPrefsJson(prefs);
+    CHECK_TRUE(serialized.find("\"swap_ctrl_cmd\": false") != std::string::npos);
+    UiPrefs parsed{};
+    CHECK_TRUE(ParseUiPrefsJson(serialized, &parsed));
+    CHECK_TRUE(!parsed.swap_ctrl_cmd);
+
+    AppOptions opts{};
+    CHECK_TRUE(ParseCommandLineArgs({"--no-swap-ctrl-cmd"}, &opts));
+    CHECK_TRUE(opts.swap_ctrl_cmd_set);
+    CHECK_TRUE(!opts.prefs.swap_ctrl_cmd);
+    CHECK_TRUE(ParseCommandLineArgs({"--swap-ctrl-cmd"}, &opts));
+    CHECK_TRUE(opts.prefs.swap_ctrl_cmd);
+}
+
+// ============================================================================
+// 7. Wheel-Scroll Translation Interpolator (Code/Document Smooth Scroll)
+// ============================================================================
+void TestScrollMotionInterpolator() {
+    constexpr uint32_t kW = 320;
+    constexpr uint32_t kH = 240;
+    constexpr uint32_t kStride = kW * 4u;
+    const ScrollRegion full_region{0, 0, kW, kH};
+
+    // Synthetic non-periodic code-editor-like texture (unique horizontal stripes per row)
+    auto fill_doc_pattern = [](std::vector<uint8_t>* buf, int y_shift) {
+        buf->assign(static_cast<size_t>(kH) * kStride, 0xFFu);
+        for (uint32_t y = 0; y < kH; ++y) {
+            const int doc_y = static_cast<int>(y) + y_shift;
+            const uint32_t line_idx = static_cast<uint32_t>((doc_y + 10000) / 14);
+            const uint32_t in_line = static_cast<uint32_t>((doc_y + 10000) % 14);
+            const uint32_t line_hash = line_idx * 2654435761u;
+            for (uint32_t x = 0; x < kW; ++x) {
+                uint8_t v = 24u;  // dark editor background
+                if (in_line >= 3 && in_line <= 10) {
+                    const uint32_t col_bit = (line_hash >> ((x / 8u) % 24u)) & 1u;
+                    if (col_bit && ((x % 8u) < 6u)) {
+                        v = static_cast<uint8_t>(160u + ((line_hash >> 24) & 0x3Fu));
+                    }
+                }
+                const size_t off = static_cast<size_t>(y) * kStride + static_cast<size_t>(x) * 4u;
+                (*buf)[off + 0] = v;
+                (*buf)[off + 1] = v;
+                (*buf)[off + 2] = v;
+                (*buf)[off + 3] = 0xFFu;
+            }
+        }
+    };
+
+    std::vector<uint8_t> prev_fb;
+    std::vector<uint8_t> curr_fb;
+    fill_doc_pattern(&prev_fb, 0);
+    fill_doc_pattern(&curr_fb, 48);  // Scrolled down 48px (curr[y] == prev[y + 48])
+
+    // 1. Exact positive and negative vertical scroll detection
+    const int dy_down = ScrollMotionInterpolator::DetectVerticalTranslation(
+        prev_fb.data(), curr_fb.data(), kW, kH, kStride, full_region);
+    CHECK_EQ(dy_down, 48);
+
+    std::vector<uint8_t> up_fb;
+    fill_doc_pattern(&up_fb, -36);  // Scrolled up 36px (curr[y] == prev[y - 36])
+    const int dy_up = ScrollMotionInterpolator::DetectVerticalTranslation(
+        prev_fb.data(), up_fb.data(), kW, kH, kStride, full_region);
+    CHECK_EQ(dy_up, -36);
+
+    // 2. Stage Manager / scaling transform must be rejected (returns 0)
+    std::vector<uint8_t> scaled_fb(static_cast<size_t>(kH) * kStride, 0xFFu);
+    for (uint32_t y = 0; y < kH; ++y) {
+        const uint32_t sy = std::min<uint32_t>(kH - 1u, static_cast<uint32_t>(y * 0.85f));
+        for (uint32_t x = 0; x < kW; ++x) {
+            const uint32_t sx = std::min<uint32_t>(kW - 1u, static_cast<uint32_t>(x * 0.85f));
+            const size_t dst = static_cast<size_t>(y) * kStride + static_cast<size_t>(x) * 4u;
+            const size_t src = static_cast<size_t>(sy) * kStride + static_cast<size_t>(sx) * 4u;
+            std::memcpy(scaled_fb.data() + dst, prev_fb.data() + src, 4u);
+        }
+    }
+    CHECK_EQ(ScrollMotionInterpolator::DetectVerticalTranslation(
+                 prev_fb.data(), scaled_fb.data(), kW, kH, kStride, full_region),
+             0);
+
+    // 3. Wheel gating + smooth decay + continuous accumulation
+    ScrollMotionInterpolator interp;
+    // Without recent wheel input, must NOT activate
+    CHECK_TRUE(!interp.OnFrameUpdated(1000, prev_fb.data(), curr_fb.data(), kW, kH, kStride, full_region));
+    CHECK_TRUE(!interp.IsAnimating());
+
+    // Notify vertical wheel -> activates glide at +48px
+    interp.NotifyVerticalWheel(1050, -1);
+    CHECK_TRUE(interp.OnFrameUpdated(1100, prev_fb.data(), curr_fb.data(), kW, kH, kStride, full_region));
+    CHECK_TRUE(interp.IsAnimating());
+    CHECK_TRUE(interp.state().offset_y > 47.0f && interp.state().offset_y < 49.0f);
+
+    // Advance 32ms (~1 tau -> decays to ~1/e of 48 ≈ 17.6px)
+    CHECK_TRUE(interp.Advance(1132));
+    CHECK_TRUE(interp.state().offset_y > 15.0f && interp.state().offset_y < 21.0f);
+
+    // Consecutive scroll frame accumulates remaining offset smoothly without snapping back
+    std::vector<uint8_t> next_fb;
+    fill_doc_pattern(&next_fb, 96);
+    CHECK_TRUE(interp.OnFrameUpdated(1132, curr_fb.data(), next_fb.data(), kW, kH, kStride, full_region));
+    CHECK_TRUE(interp.state().offset_y > 60.0f && interp.state().offset_y < 70.0f);
+
+    // Eventually settles to 0
+    for (uint64_t t = 1150; t <= 1600; t += 25) {
+        interp.Advance(t);
+    }
+    CHECK_TRUE(!interp.IsAnimating());
+    CHECK_EQ(static_cast<int>(interp.state().offset_y), 0);
+}
+
+// ============================================================================
+// 8. Frame-Generation Mode CLI/Prefs, FrameGenPacer & Neural Flow Weights Tests
+// ============================================================================
+void TestFrameGenModeCliPrefsAndInterpolator() {
+    // 1. FrameGenMode contract & cycle order
+    CHECK_EQ(std::string(FrameGenModeToString(FrameGenMode::Off)), std::string("off"));
+    CHECK_EQ(std::string(FrameGenModeToString(FrameGenMode::OpticalFlow)), std::string("flow"));
+    CHECK_EQ(std::string(FrameGenModeToString(FrameGenMode::Neural)), std::string("neural"));
+
+    CHECK_TRUE(std::wstring(FrameGenModeHudLabel(FrameGenMode::Off)) == L"FG:Off");
+    CHECK_TRUE(std::wstring(FrameGenModeHudLabel(FrameGenMode::OpticalFlow)) == L"FG:Flow");
+    CHECK_TRUE(std::wstring(FrameGenModeHudLabel(FrameGenMode::Neural)) == L"FG:Neural");
+
+    CHECK_TRUE(NextFrameGenMode(FrameGenMode::Off) == FrameGenMode::OpticalFlow);
+    CHECK_TRUE(NextFrameGenMode(FrameGenMode::OpticalFlow) == FrameGenMode::Neural);
+    CHECK_TRUE(NextFrameGenMode(FrameGenMode::Neural) == FrameGenMode::Off);
+
+    FrameGenMode m = FrameGenMode::Neural;
+    CHECK_TRUE(!TryParseFrameGenMode("off", nullptr));
+    CHECK_TRUE(TryParseFrameGenMode("off", &m) && m == FrameGenMode::Off);
+    CHECK_TRUE(TryParseFrameGenMode("none", &m) && m == FrameGenMode::Off);
+    CHECK_TRUE(TryParseFrameGenMode("0", &m) && m == FrameGenMode::Off);
+    CHECK_TRUE(TryParseFrameGenMode("flow", &m) && m == FrameGenMode::OpticalFlow);
+    CHECK_TRUE(TryParseFrameGenMode("optical-flow", &m) && m == FrameGenMode::OpticalFlow);
+    CHECK_TRUE(TryParseFrameGenMode("opticalflow", &m) && m == FrameGenMode::OpticalFlow);
+    CHECK_TRUE(TryParseFrameGenMode("neural", &m) && m == FrameGenMode::Neural);
+    CHECK_TRUE(TryParseFrameGenMode("ai", &m) && m == FrameGenMode::Neural);
+    CHECK_TRUE(TryParseFrameGenMode("hybrid", &m) && m == FrameGenMode::Neural);
+    CHECK_TRUE(!TryParseFrameGenMode("invalid-mode", &m));
+
+    // 2. ui-prefs.json serialization & round-trip (non-sensitive only!)
+    {
+        UiPrefs def_prefs{};
+        CHECK_TRUE(def_prefs.quality_mode == QualityMode::Turbo);
+        CHECK_TRUE(def_prefs.frame_gen_mode == FrameGenMode::Neural);
+        std::string json_def = SerializeUiPrefsJson(def_prefs);
+        CHECK_TRUE(json_def.find("\"quality_mode\": \"turbo\"") != std::string::npos);
+        CHECK_TRUE(json_def.find("\"frame_gen\": \"neural\"") != std::string::npos);
+        CHECK_TRUE(json_def.find("password") == std::string::npos);
+        CHECK_TRUE(json_def.find("username") == std::string::npos);
+
+        for (FrameGenMode target : {FrameGenMode::Off, FrameGenMode::OpticalFlow, FrameGenMode::Neural}) {
+            UiPrefs src{};
+            src.cursor_scale = 2.4f;
+            src.quality_mode = QualityMode::Sharp;
+            src.frame_gen_mode = target;
+            src.fullscreen = false;
+            src.swap_ctrl_cmd = true;
+
+            const std::string text = SerializeUiPrefsJson(src);
+            UiPrefs dst{};
+            dst.frame_gen_mode = NextFrameGenMode(target);
+            CHECK_TRUE(ParseUiPrefsJson(text, &dst));
+            CHECK_TRUE(dst.frame_gen_mode == target);
+            CHECK_TRUE(dst.quality_mode == QualityMode::Sharp);
+            CHECK_TRUE(!dst.fullscreen);
+            CHECK_TRUE(std::fabs(dst.cursor_scale - 2.4f) < 0.05f);
+        }
+
+        // Legacy ui-prefs.json without frame_gen preserves built-in Neural default
+        UiPrefs legacy{};
+        CHECK_TRUE(ParseUiPrefsJson("{\"cursor_scale\": 1.6, \"quality_mode\": \"adaptive\"}\n", &legacy));
+        CHECK_TRUE(legacy.quality_mode == QualityMode::Adaptive);
+        CHECK_TRUE(legacy.frame_gen_mode == FrameGenMode::Neural);
+
+        // Case-insensitive alias parsing in ui-prefs.json
+        UiPrefs alias_prefs{};
+        CHECK_TRUE(ParseUiPrefsJson("{\"frame_gen\": \"Optical-Flow\"}", &alias_prefs));
+        CHECK_TRUE(alias_prefs.frame_gen_mode == FrameGenMode::OpticalFlow);
+        CHECK_TRUE(ParseUiPrefsJson("{\"frame_gen\": \"Neural\"}", &alias_prefs));
+        CHECK_TRUE(alias_prefs.frame_gen_mode == FrameGenMode::Neural);
+    }
+
+    // 3. CLI --frame-gen & --quality defaults, parsing & help text
+    {
+        const std::string usage = FormatUsageText();
+        CHECK_TRUE(usage.find("--frame-gen") != std::string::npos);
+        CHECK_TRUE(usage.find("(default: turbo)") != std::string::npos);
+        CHECK_TRUE(usage.find("(default: neural)") != std::string::npos);
+
+        AppOptions opts{};
+        CHECK_TRUE(!opts.quality_set);
+        CHECK_TRUE(!opts.frame_gen_set);
+        CHECK_TRUE(opts.prefs.quality_mode == QualityMode::Turbo);
+        CHECK_TRUE(opts.prefs.frame_gen_mode == FrameGenMode::Neural);
+
+        CHECK_TRUE(ParseCommandLineArgs({"--frame-gen", "flow"}, &opts));
+        CHECK_TRUE(opts.frame_gen_set);
+        CHECK_TRUE(opts.prefs.frame_gen_mode == FrameGenMode::OpticalFlow);
+
+        CHECK_TRUE(ParseCommandLineArgs({"--frame-gen=NEURAL"}, &opts));
+        CHECK_TRUE(opts.prefs.frame_gen_mode == FrameGenMode::Neural);
+
+        CHECK_TRUE(ParseCommandLineArgs({"--frame-gen", "off"}, &opts));
+        CHECK_TRUE(opts.prefs.frame_gen_mode == FrameGenMode::Off);
+
+        CHECK_TRUE(ParseCommandLineArgs({"--frame-gen", "optical-flow"}, &opts));
+        CHECK_TRUE(opts.prefs.frame_gen_mode == FrameGenMode::OpticalFlow);
+
+        CHECK_TRUE(ParseCommandLineArgs({"--frame-gen=ai"}, &opts));
+        CHECK_TRUE(opts.prefs.frame_gen_mode == FrameGenMode::Neural);
+
+        AppOptions bad_val{};
+        CHECK_TRUE(!ParseCommandLineArgs({"--frame-gen", "turbo"}, &bad_val));
+        CHECK_TRUE(!bad_val.error_message.empty());
+
+        AppOptions missing_val{};
+        CHECK_TRUE(!ParseCommandLineArgs({"--frame-gen"}, &missing_val));
+        CHECK_TRUE(!missing_val.error_message.empty());
+    }
+
+#if TEST_HAS_FRAME_INTERPOLATOR
+    // 4. FrameGenPacer cross-platform timing & alpha sampling tests
+    {
+        FrameGenPacer pacer;
+        float alpha = -1.0f;
+        CHECK_TRUE(!pacer.IsAnimating(1000, FrameGenMode::OpticalFlow));
+        CHECK_TRUE(!pacer.SampleAlpha(1000, FrameGenMode::OpticalFlow, &alpha));
+        CHECK_EQ(static_cast<uint64_t>(pacer.interval_ms()), FrameGenPacer::kDefaultIntervalMs);
+
+        // Feed two 20 FPS frames (50ms apart)
+        pacer.OnNewFrame(1000);
+        pacer.OnNewFrame(1050);
+        CHECK_TRUE(pacer.interval_ms() >= static_cast<double>(FrameGenPacer::kMinIntervalMs));
+        CHECK_TRUE(pacer.interval_ms() <= static_cast<double>(FrameGenPacer::kMaxIntervalMs));
+
+        // Mode Off never animates or synthesizes
+        CHECK_TRUE(!pacer.IsAnimating(1070, FrameGenMode::Off));
+        CHECK_TRUE(!pacer.SampleAlpha(1070, FrameGenMode::Off, &alpha));
+
+        // Mid-interval (~12ms and ~26ms after frame at 1050) animates monotonically in (0, 1)
+        float alpha_early = 0.0f;
+        float alpha_late = 0.0f;
+        CHECK_TRUE(pacer.IsAnimating(1062, FrameGenMode::OpticalFlow));
+        CHECK_TRUE(pacer.IsAnimating(1062, FrameGenMode::Neural));
+        CHECK_TRUE(pacer.SampleAlpha(1062, FrameGenMode::OpticalFlow, &alpha_early));
+        CHECK_TRUE(pacer.SampleAlpha(1076, FrameGenMode::Neural, &alpha_late));
+        CHECK_TRUE(alpha_early > 0.0f && alpha_early < 1.0f);
+        CHECK_TRUE(alpha_late > alpha_early && alpha_late < 1.0f);
+
+        // Once elapsed exceeds interval, pacer settles to crisp native frame (returns false)
+        CHECK_TRUE(!pacer.IsAnimating(1250, FrameGenMode::OpticalFlow));
+        CHECK_TRUE(!pacer.SampleAlpha(1250, FrameGenMode::OpticalFlow, &alpha));
+
+        // Extreme short/long deltas stay clamped within [kMinIntervalMs, kMaxIntervalMs]
+        for (int i = 0; i < 6; ++i) {
+            pacer.OnNewFrame(2000 + static_cast<uint64_t>(i) * 4u);
+        }
+        CHECK_TRUE(pacer.interval_ms() >= static_cast<double>(FrameGenPacer::kMinIntervalMs));
+        pacer.OnNewFrame(5000);
+        CHECK_TRUE(pacer.interval_ms() <= static_cast<double>(FrameGenPacer::kMaxIntervalMs));
+
+        pacer.Reset();
+        CHECK_TRUE(!pacer.IsAnimating(5015, FrameGenMode::Neural));
+        CHECK_TRUE(!pacer.SampleAlpha(5015, FrameGenMode::Neural, &alpha));
+
+        // 4b. Tiny dirty-region FrameGen skip filter (skips cursor blink/clock/typing; keeps scrolling/windows)
+        CHECK_TRUE(FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(0, 1600, 100, 100));
+        CHECK_TRUE(FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(2560, 0, 100, 100));
+        CHECK_TRUE(FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(2560, 1600, 0, 100));
+        CHECK_TRUE(FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(2560, 1600, 100, 0));
+        CHECK_TRUE(FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(2560, 1600, 16, 24));   // cursor blink
+        CHECK_TRUE(FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(2560, 1600, 120, 32));  // clock tick
+        CHECK_TRUE(FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(2560, 1600, 100, 40));  // single-line typing
+        CHECK_TRUE(FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(2560, 1600, 150, 50));  // small badge (<2% & <192px)
+        CHECK_TRUE(!FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(2560, 1600, 400, 300));  // scrolling editor
+        CHECK_TRUE(!FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(2560, 1600, 800, 600));  // Stage Manager window
+        CHECK_TRUE(!FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(2560, 1600, 2560, 1600));  // full frame
+
+        // 4c. Cached synthesized frame reuse across WM_MOUSEMOVE redraws
+        CHECK_TRUE(FrameGenPacer::ShouldReuseCachedSynthesis(
+            true, 0.51f, 0.50f, FrameGenMode::Neural, FrameGenMode::Neural));
+        CHECK_TRUE(FrameGenPacer::ShouldReuseCachedSynthesis(
+            true, 0.48f, 0.50f, FrameGenMode::OpticalFlow, FrameGenMode::OpticalFlow));
+        CHECK_TRUE(!FrameGenPacer::ShouldReuseCachedSynthesis(
+            true, 0.531f, 0.50f, FrameGenMode::Neural, FrameGenMode::Neural));
+        CHECK_TRUE(!FrameGenPacer::ShouldReuseCachedSynthesis(
+            true, 0.469f, 0.50f, FrameGenMode::Neural, FrameGenMode::Neural));
+        CHECK_TRUE(!FrameGenPacer::ShouldReuseCachedSynthesis(
+            true, 0.50f, 0.50f, FrameGenMode::Neural, FrameGenMode::OpticalFlow));
+        CHECK_TRUE(!FrameGenPacer::ShouldReuseCachedSynthesis(
+            true, 0.50f, 0.50f, FrameGenMode::OpticalFlow, FrameGenMode::Neural));
+        CHECK_TRUE(!FrameGenPacer::ShouldReuseCachedSynthesis(
+            false, 0.50f, 0.50f, FrameGenMode::Neural, FrameGenMode::Neural));
+    }
+#endif
+
+#if TEST_HAS_NEURAL_FLOW_WEIGHTS
+    // 5. Neural v2 3-layer 8->16->16->7 Residual CNN weights & EvalNeuralFlowPatch verification
+    {
+        using namespace mac_mirror::neural_flow;
+        CHECK_EQ(kVersion, 2);
+        CHECK_EQ(kInChannels, 8);
+        CHECK_EQ(kHiddenChannels, 16);
+        CHECK_EQ(kOutChannels, 7);
+        CHECK_EQ(sizeof(kConv1Weight) / sizeof(float), static_cast<size_t>(16 * 8 * 9));
+        CHECK_EQ(sizeof(kConv1Bias) / sizeof(float), static_cast<size_t>(16));
+        CHECK_EQ(sizeof(kConv2Weight) / sizeof(float), static_cast<size_t>(16 * 16 * 9));
+        CHECK_EQ(sizeof(kConv2Bias) / sizeof(float), static_cast<size_t>(16));
+        CHECK_EQ(sizeof(kConv3Weight) / sizeof(float), static_cast<size_t>(7 * 16 * 9));
+        CHECK_EQ(sizeof(kConv3Bias) / sizeof(float), static_cast<size_t>(7));
+
+        double weight_energy = 0.0;
+        for (float w : kConv1Weight) {
+            CHECK_TRUE(std::isfinite(w));
+            weight_energy += static_cast<double>(w) * static_cast<double>(w);
+        }
+        for (float b : kConv1Bias) CHECK_TRUE(std::isfinite(b));
+        for (float w : kConv2Weight) {
+            CHECK_TRUE(std::isfinite(w));
+            weight_energy += static_cast<double>(w) * static_cast<double>(w);
+        }
+        for (float b : kConv2Bias) CHECK_TRUE(std::isfinite(b));
+        for (float w : kConv3Weight) {
+            CHECK_TRUE(std::isfinite(w));
+            weight_energy += static_cast<double>(w) * static_cast<double>(w);
+        }
+        for (float b : kConv3Bias) CHECK_TRUE(std::isfinite(b));
+        CHECK_TRUE(weight_energy > 1e-4);
+
+        // Static Retina glyph edge: I0 == I1, warped_diff=0, v_c=0, alpha=0.5, motion_prior=0
+        float static_patch[8 * 9] = {};
+        for (int ky = 0; ky < 3; ++ky) {
+            for (int kx = 0; kx < 3; ++kx) {
+                const int idx = ky * 3 + kx;
+                const float luma = (kx == 1) ? 0.92f : 0.10f;  // crisp 1px glyph stroke
+                static_patch[0 * 9 + idx] = luma;              // I0
+                static_patch[1 * 9 + idx] = luma;              // I1 (identical static text)
+                static_patch[2 * 9 + idx] = 0.0f;              // warped_diff
+                static_patch[3 * 9 + idx] = 0.95f;             // high gradient magnitude
+                static_patch[4 * 9 + idx] = 0.0f;              // vx_c / kFlowNormScale
+                static_patch[5 * 9 + idx] = 0.0f;              // vy_c / kFlowNormScale
+                static_patch[6 * 9 + idx] = 0.5f;              // alpha
+                static_patch[7 * 9 + idx] = 0.0f;              // motion_prior
+            }
+        }
+        float static_out[7] = {};
+        EvalNeuralFlowPatch(static_patch, static_out);
+        for (int c = 0; c < 7; ++c) CHECK_TRUE(std::isfinite(static_out[c]));
+        CHECK_TRUE(static_out[0] >= -kResidualFlowScale && static_out[0] <= kResidualFlowScale);
+        CHECK_TRUE(static_out[1] >= -kResidualFlowScale && static_out[1] <= kResidualFlowScale);
+        CHECK_TRUE(static_out[2] >= 0.0f && static_out[2] <= 1.0f);
+        CHECK_TRUE(static_out[3] >= 0.0f && static_out[3] < 0.08f);
+        for (int c = 4; c < 7; ++c) {
+            CHECK_TRUE(static_out[c] >= -kRgbResidualScale && static_out[c] <= kRgbResidualScale);
+            CHECK_TRUE(std::fabs(static_out[c]) < 0.05f);
+        }
+
+        // Moving Stage Manager window border patch: verify bounded flow refinement, confidence & RGB residuals
+        float motion_patch[8 * 9] = {};
+        for (int ic = 0; ic < 8; ++ic) {
+            for (int k = 0; k < 9; ++k) {
+                motion_patch[ic * 9 + k] = 0.15f * static_cast<float>((ic + k) % 5);
+            }
+        }
+        for (int k = 0; k < 9; ++k) {
+            motion_patch[4 * 9 + k] = 0.35f;   // vx_c / kFlowNormScale
+            motion_patch[5 * 9 + k] = -0.25f;  // vy_c / kFlowNormScale
+            motion_patch[6 * 9 + k] = 0.5f;    // alpha
+            motion_patch[7 * 9 + k] = 1.0f;    // strong motion_prior
+        }
+        float motion_out[7] = {};
+        EvalNeuralFlowPatch(motion_patch, motion_out);
+        for (int c = 0; c < 7; ++c) CHECK_TRUE(std::isfinite(motion_out[c]));
+        CHECK_TRUE(motion_out[0] >= -kResidualFlowScale && motion_out[0] <= kResidualFlowScale);
+        CHECK_TRUE(motion_out[1] >= -kResidualFlowScale && motion_out[1] <= kResidualFlowScale);
+        CHECK_TRUE(motion_out[2] >= 0.0f && motion_out[2] <= 1.0f);
+        CHECK_TRUE(motion_out[3] >= 0.0f && motion_out[3] <= 1.0f);
+        for (int c = 4; c < 7; ++c) {
+            CHECK_TRUE(motion_out[c] >= -kRgbResidualScale && motion_out[c] <= kRgbResidualScale);
+        }
+    }
+#endif
+}
+
+#if TEST_HAS_PERIODIC_ANIM_LEARNER
+// ============================================================================
+// 9. ANC Phase-Locked Periodic Animation Learner (GIF / Spinner Cycle Predictor)
+// ============================================================================
+void TestPeriodicAnimLearner() {
+    constexpr uint32_t kFbW = 320;
+    constexpr uint32_t kFbH = 240;
+    constexpr uint32_t kStride = kFbW * 4u;
+    const AnimRoi roi{40, 36, 96, 96};
+
+    auto render_gif_frame = [&](std::vector<uint8_t>* fb, size_t phase) {
+        fb->assign(static_cast<size_t>(kFbH) * kStride, 18u);
+        for (uint32_t y = 0; y < kFbH; ++y) {
+            for (uint32_t x = 0; x < kFbW; ++x) {
+                (*fb)[static_cast<size_t>(y) * kStride + static_cast<size_t>(x) * 4u + 3u] = 0xFFu;
+            }
+        }
+        for (uint32_t ry = 0; ry < roi.h; ++ry) {
+            for (uint32_t rx = 0; rx < roi.w; ++rx) {
+                uint8_t b = 24u;
+                uint8_t g = 26u;
+                uint8_t r = 30u;
+                switch (phase % 5u) {
+                    case 0u:
+                        if (rx < 48u && ry < 48u) { b = 225u; g = 232u; r = 240u; }
+                        break;
+                    case 1u:
+                        if (rx >= 48u && ry < 48u) { b = 235u; g = 220u; r = 210u; }
+                        break;
+                    case 2u:
+                        if (rx >= 48u && ry >= 48u) { b = 210u; g = 238u; r = 225u; }
+                        break;
+                    case 3u:
+                        if (rx < 48u && ry >= 48u) { b = 240u; g = 215u; r = 235u; }
+                        break;
+                    default:
+                        if (ry >= 30u && ry < 66u) {
+                            const uint8_t stripe = ((rx / 12u) % 2u == 0u) ? 236u : 132u;
+                            b = stripe;
+                            g = static_cast<uint8_t>(stripe - 16u);
+                            r = stripe;
+                        }
+                        break;
+                }
+                const size_t off =
+                    static_cast<size_t>(roi.y + ry) * kStride + static_cast<size_t>(roi.x + rx) * 4u;
+                (*fb)[off + 0u] = b;
+                (*fb)[off + 1u] = g;
+                (*fb)[off + 2u] = r;
+                (*fb)[off + 3u] = 0xFFu;
+            }
+        }
+    };
+
+    PeriodicAnimLearner learner;
+    std::vector<uint8_t> fb;
+
+    // 1. Feed 2 full cycles (10 frames) of a 5-frame synthetic looping GIF with jittery timestamps (~80ms/frame -> 400ms period)
+    const int64_t jitter_ms[10] = {0, -11, 13, -8, 10, -6, 9, -12, 7, 4};
+    uint64_t last_t = 1000u;
+    for (size_t step = 0; step < 10u; ++step) {
+        render_gif_frame(&fb, step % 5u);
+        const int64_t nominal = 1000 + static_cast<int64_t>(step) * 80 + jitter_ms[step];
+        last_t = static_cast<uint64_t>(nominal);
+        learner.ObserveFrame(last_t, fb.data(), kFbW, kFbH, kStride, roi);
+    }
+
+    CHECK_TRUE(learner.IsLocked(last_t));
+    CHECK_EQ(learner.locked_period_frames(), static_cast<size_t>(5));
+    CHECK_TRUE(learner.locked_period_ms() > 300.0 && learner.locked_period_ms() < 500.0);
+
+    // 2. SynthesizeAt produces valid interpolated ROI pixels across network packet gaps
+    AnimRoi synth_roi{};
+    std::vector<uint8_t> synth_early;
+    std::vector<uint8_t> synth_late;
+    CHECK_TRUE(learner.IsLocked(last_t + 45u));
+    CHECK_TRUE(learner.IsLocked(last_t + 185u));
+    CHECK_TRUE(learner.SynthesizeAt(last_t + 45u, &synth_roi, &synth_early));
+    CHECK_TRUE(learner.SynthesizeAt(last_t + 185u, &synth_roi, &synth_late));
+    CHECK_EQ(synth_roi.x, roi.x);
+    CHECK_EQ(synth_roi.y, roi.y);
+    CHECK_EQ(synth_roi.w, roi.w);
+    CHECK_EQ(synth_roi.h, roi.h);
+    CHECK_EQ(synth_early.size(), static_cast<size_t>(roi.w) * roi.h * 4u);
+    CHECK_EQ(synth_late.size(), static_cast<size_t>(roi.w) * roi.h * 4u);
+
+    bool pixels_differ_across_gap = false;
+    for (size_t px = 0; px < static_cast<size_t>(roi.w) * roi.h; ++px) {
+        CHECK_EQ(synth_early[px * 4u + 3u], 0xFFu);
+        CHECK_EQ(synth_late[px * 4u + 3u], 0xFFu);
+        if (synth_early[px * 4u + 0u] != synth_late[px * 4u + 0u] ||
+            synth_early[px * 4u + 1u] != synth_late[px * 4u + 1u] ||
+            synth_early[px * 4u + 2u] != synth_late[px * 4u + 2u]) {
+            pixels_differ_across_gap = true;
+        }
+    }
+    CHECK_TRUE(pixels_differ_across_gap);
+
+    // 3. Residual spike (content change inside ROI) immediately breaks lock in 0ms
+    for (uint32_t ry = 0; ry < roi.h; ++ry) {
+        for (uint32_t rx = 0; rx < roi.w; ++rx) {
+            const size_t off =
+                static_cast<size_t>(roi.y + ry) * kStride + static_cast<size_t>(roi.x + rx) * 4u;
+            fb[off + 0u] = 250u;
+            fb[off + 1u] = 245u;
+            fb[off + 2u] = 252u;
+            fb[off + 3u] = 0xFFu;
+        }
+    }
+    const uint64_t spike_t = last_t + 80u;
+    learner.ObserveFrame(spike_t, fb.data(), kFbW, kFbH, kStride, roi);
+    CHECK_TRUE(!learner.IsLocked(spike_t));
+    CHECK_TRUE(!learner.SynthesizeAt(spike_t + 16u, &synth_roi, &synth_early));
+
+    // 4. Re-lock and verify NotifyUserInteraction() immediately cancels lock in 0ms
+    learner.Reset();
+    uint64_t relock_t = 5000u;
+    for (size_t step = 0; step < 10u; ++step) {
+        render_gif_frame(&fb, step % 5u);
+        relock_t = static_cast<uint64_t>(5000 + static_cast<int64_t>(step) * 80 + jitter_ms[step]);
+        learner.ObserveFrame(relock_t, fb.data(), kFbW, kFbH, kStride, roi);
+    }
+    CHECK_TRUE(learner.IsLocked(relock_t));
+    learner.NotifyUserInteraction();
+    CHECK_TRUE(!learner.IsLocked(relock_t));
+    CHECK_TRUE(!learner.SynthesizeAt(relock_t + 16u, &synth_roi, &synth_early));
+
+    // 5. 45-frame / 4.5s Long-GIF drop-resilient phase-bucket & progressive gap-fill test
+    auto render_long_gif_frame = [&](std::vector<uint8_t>* out_fb, size_t frame_idx) {
+        constexpr size_t kPeriod = 45u;
+        constexpr double kTwoPi = 6.28318530717958647692;
+        const size_t f = frame_idx % kPeriod;
+        const double angle = kTwoPi * static_cast<double>(f) / static_cast<double>(kPeriod);
+        const double cx = 48.0 + 26.0 * std::cos(angle);
+        const double cy = 48.0 + 26.0 * std::sin(angle);
+        const uint32_t bar_w = 12u + static_cast<uint32_t>((f * 72u) / (kPeriod - 1u));
+        const uint8_t orb_r = static_cast<uint8_t>(160 + static_cast<int>(85.0 * std::sin(angle)));
+        const uint8_t orb_g = static_cast<uint8_t>(160 + static_cast<int>(85.0 * std::cos(angle)));
+        const uint8_t orb_b = static_cast<uint8_t>(220 - static_cast<int>(60.0 * std::sin(angle)));
+
+        out_fb->assign(static_cast<size_t>(kFbH) * kStride, 18u);
+        for (uint32_t y = 0; y < kFbH; ++y) {
+            for (uint32_t x = 0; x < kFbW; ++x) {
+                (*out_fb)[static_cast<size_t>(y) * kStride + static_cast<size_t>(x) * 4u + 3u] = 0xFFu;
+            }
+        }
+        for (uint32_t ry = 0; ry < roi.h; ++ry) {
+            for (uint32_t rx = 0; rx < roi.w; ++rx) {
+                uint8_t b = 22u;
+                uint8_t g = 24u;
+                uint8_t r = 28u;
+                const double dx = static_cast<double>(rx) - cx;
+                const double dy = static_cast<double>(ry) - cy;
+                if (dx * dx + dy * dy <= 14.0 * 14.0) {
+                    b = orb_b;
+                    g = orb_g;
+                    r = orb_r;
+                } else if (ry >= 84u && ry < 92u && rx >= 6u && rx < 6u + bar_w) {
+                    b = 210u;
+                    g = 230u;
+                    r = 240u;
+                }
+                const size_t off =
+                    static_cast<size_t>(roi.y + ry) * kStride + static_cast<size_t>(roi.x + rx) * 4u;
+                (*out_fb)[off + 0u] = b;
+                (*out_fb)[off + 1u] = g;
+                (*out_fb)[off + 2u] = r;
+                (*out_fb)[off + 3u] = 0xFFu;
+            }
+        }
+    };
+
+    auto is_dropped = [](const std::vector<size_t>& drops, size_t idx) -> bool {
+        for (size_t d : drops) {
+            if (d == idx) return true;
+        }
+        return false;
+    };
+
+    const std::vector<size_t> lap1_drops = {5u, 14u, 23u, 32u, 41u};                // 5 dropped -> 40 received
+    const std::vector<size_t> lap2_drops = {2u, 8u, 17u, 21u, 29u, 35u, 39u, 44u};  // 8 different dropped -> 37 received
+
+    PeriodicAnimLearner long_learner;
+    uint64_t long_last_t = 10000u;
+    size_t lap1_received = 0u;
+    size_t lap2_received = 0u;
+    bool observed_lock = false;
+    size_t populated_at_lock = 0u;
+
+    for (size_t lap = 0; lap < 2u; ++lap) {
+        const auto& drops = (lap == 0u) ? lap1_drops : lap2_drops;
+        for (size_t f = 0; f < 45u; ++f) {
+            if (is_dropped(drops, f)) {
+                continue;
+            }
+            const size_t global_idx = lap * 45u + f;
+            const int64_t jitter = static_cast<int64_t>((global_idx * 17u + 5u) % 51u) - 25;
+            long_last_t = static_cast<uint64_t>(10000 + static_cast<int64_t>(global_idx) * 100 + jitter);
+            render_long_gif_frame(&fb, f);
+            long_learner.ObserveFrame(long_last_t, fb.data(), kFbW, kFbH, kStride, roi);
+            if (lap == 0u) {
+                ++lap1_received;
+            } else {
+                ++lap2_received;
+                if (!observed_lock && long_learner.IsLocked(long_last_t)) {
+                    observed_lock = true;
+                    populated_at_lock = long_learner.populated_buckets();
+                }
+            }
+        }
+    }
+
+    CHECK_EQ(lap1_received, static_cast<size_t>(40));
+    CHECK_EQ(lap2_received, static_cast<size_t>(37));
+    CHECK_TRUE(observed_lock);
+    CHECK_TRUE(long_learner.IsLocked(long_last_t));
+    CHECK_TRUE(long_learner.locked_period_ms() >= 4500.0 * 0.95 &&
+               long_learner.locked_period_ms() <= 4500.0 * 1.05);
+    CHECK_TRUE(long_learner.populated_buckets() > populated_at_lock);
+    CHECK_TRUE(long_learner.memory_bytes() > 0u);
+    CHECK_TRUE(long_learner.memory_bytes() <= PeriodicAnimLearner::kMaxMemoryBytes);
+
+    // Synthesize crisp BGRA frames across a 400ms packet stall
+    std::vector<uint8_t> stall_a;
+    std::vector<uint8_t> stall_b;
+    std::vector<uint8_t> stall_c;
+    CHECK_TRUE(long_learner.IsLocked(long_last_t + 400u));
+    CHECK_TRUE(long_learner.SynthesizeAt(long_last_t + 80u, &synth_roi, &stall_a));
+    CHECK_TRUE(long_learner.SynthesizeAt(long_last_t + 220u, &synth_roi, &stall_b));
+    CHECK_TRUE(long_learner.SynthesizeAt(long_last_t + 400u, &synth_roi, &stall_c));
+    CHECK_EQ(stall_a.size(), static_cast<size_t>(roi.w) * roi.h * 4u);
+    CHECK_EQ(stall_c.size(), static_cast<size_t>(roi.w) * roi.h * 4u);
+
+    bool long_stall_differs = false;
+    bool long_has_bright_orb = false;
+    for (size_t px = 0; px < static_cast<size_t>(roi.w) * roi.h; ++px) {
+        CHECK_EQ(stall_a[px * 4u + 3u], 0xFFu);
+        CHECK_EQ(stall_b[px * 4u + 3u], 0xFFu);
+        CHECK_EQ(stall_c[px * 4u + 3u], 0xFFu);
+        if (stall_c[px * 4u + 0u] > 140u || stall_c[px * 4u + 1u] > 140u ||
+            stall_c[px * 4u + 2u] > 140u) {
+            long_has_bright_orb = true;
+        }
+        if (stall_a[px * 4u + 0u] != stall_c[px * 4u + 0u] ||
+            stall_a[px * 4u + 1u] != stall_c[px * 4u + 1u] ||
+            stall_a[px * 4u + 2u] != stall_c[px * 4u + 2u]) {
+            long_stall_differs = true;
+        }
+    }
+    CHECK_TRUE(long_has_bright_orb);
+    CHECK_TRUE(long_stall_differs);
+
+    // Residual content change on long GIF breaks lock in 0ms
+    for (uint32_t ry = 0; ry < roi.h; ++ry) {
+        for (uint32_t rx = 0; rx < roi.w; ++rx) {
+            const size_t off =
+                static_cast<size_t>(roi.y + ry) * kStride + static_cast<size_t>(roi.x + rx) * 4u;
+            fb[off + 0u] = 248u;
+            fb[off + 1u] = 244u;
+            fb[off + 2u] = 250u;
+            fb[off + 3u] = 0xFFu;
+        }
+    }
+    const uint64_t long_spike_t = long_last_t + 100u;
+    long_learner.ObserveFrame(long_spike_t, fb.data(), kFbW, kFbH, kStride, roi);
+    CHECK_TRUE(!long_learner.IsLocked(long_spike_t));
+    CHECK_TRUE(!long_learner.SynthesizeAt(long_spike_t + 16u, &synth_roi, &stall_a));
+
+    // Re-lock long GIF and confirm NotifyUserInteraction() breaks lock in 0ms
+    long_learner.Reset();
+    uint64_t long_relock_t = 30000u;
+    for (size_t step = 0; step < 50u; ++step) {
+        long_relock_t = 30000u + static_cast<uint64_t>(step) * 100u;
+        render_long_gif_frame(&fb, step % 45u);
+        long_learner.ObserveFrame(long_relock_t, fb.data(), kFbW, kFbH, kStride, roi);
+    }
+    CHECK_TRUE(long_learner.IsLocked(long_relock_t));
+    long_learner.NotifyUserInteraction();
+    CHECK_TRUE(!long_learner.IsLocked(long_relock_t));
+    CHECK_TRUE(!long_learner.SynthesizeAt(long_relock_t + 16u, &synth_roi, &stall_a));
+
+    // 6. Static unchanging ROI (including tiny low-amplitude noise) must NEVER lock
+    PeriodicAnimLearner static_learner;
+    uint64_t static_t = 50000u;
+    for (size_t step = 0; step < 24u; ++step) {
+        fb.assign(static_cast<size_t>(kFbH) * kStride, 40u);
+        const uint8_t jitter_luma = static_cast<uint8_t>(40u + (step % 2u) * 2u);
+        for (uint32_t ry = 0; ry < roi.h; ++ry) {
+            for (uint32_t rx = 0; rx < roi.w; ++rx) {
+                const size_t off =
+                    static_cast<size_t>(roi.y + ry) * kStride + static_cast<size_t>(roi.x + rx) * 4u;
+                fb[off + 0u] = jitter_luma;
+                fb[off + 1u] = jitter_luma;
+                fb[off + 2u] = jitter_luma;
+                fb[off + 3u] = 0xFFu;
+            }
+        }
+        static_t = 50000u + static_cast<uint64_t>(step) * 100u;
+        static_learner.ObserveFrame(static_t, fb.data(), kFbW, kFbH, kStride, roi);
+    }
+    CHECK_TRUE(!static_learner.IsLocked(static_t));
+
+    // 7. Strict 64 MB memory budget check even at maximum 512x512 ROI
+    {
+        constexpr uint32_t kBigFbW = 1024u;
+        constexpr uint32_t kBigFbH = 1024u;
+        constexpr uint32_t kBigStride = kBigFbW * 4u;
+        const AnimRoi big_roi{64u, 64u, 512u, 512u};
+        std::vector<uint8_t> big_fb(static_cast<size_t>(kBigFbH) * kBigStride, 16u);
+        PeriodicAnimLearner big_learner;
+        for (size_t step = 0; step < 80u; ++step) {
+            const uint32_t band_y = static_cast<uint32_t>((step * 6u) % 480u);
+            std::fill(big_fb.begin(), big_fb.end(), 16u);
+            for (uint32_t ry = band_y; ry < band_y + 32u; ++ry) {
+                uint8_t* row = big_fb.data() + static_cast<size_t>(big_roi.y + ry) * kBigStride +
+                               static_cast<size_t>(big_roi.x) * 4u;
+                std::memset(row, static_cast<int>(180u + (step % 40u)), 512u * 4u);
+            }
+            big_learner.ObserveFrame(
+                1000u + static_cast<uint64_t>(step) * 100u,
+                big_fb.data(),
+                kBigFbW,
+                kBigFbH,
+                kBigStride,
+                big_roi);
+            CHECK_TRUE(big_learner.memory_bytes() <= PeriodicAnimLearner::kMaxMemoryBytes);
+        }
+        CHECK_TRUE(big_learner.memory_bytes() > 0u);
+        CHECK_TRUE(big_learner.memory_bytes() <= PeriodicAnimLearner::kMaxMemoryBytes);
+    }
+}
+#endif
+
+}  // namespace
+
+int main() {
+    std::cout << "[test_rfb_core] Running SOCKS5 framing tests...\n";
+    TestSocks5Framing();
+
+    std::cout << "[test_rfb_core] Running Apple DH 4096-bit & VncAuth DES crypto tests...\n";
+    TestCryptoAndAppleDh();
+
+    std::cout << "[test_rfb_core] Running ZRLE / CopyRect / Raw / RichCursor decoder tests...\n";
+    TestDecodersAndCursor();
+
+    std::cout << "[test_rfb_core] Running Adaptive Quality & 6ms rate-limiter tests...\n";
+    TestAdaptiveQualityTransitions();
+
+    std::cout << "[test_rfb_core] Running KeyMap, Hangul toggle, Clipboard & CLI options tests...\n";
+    TestKeyMapClipboardAndCliOptions();
+
+    std::cout << "[test_rfb_core] Running Wheel-Scroll Translation Interpolator tests...\n";
+    TestScrollMotionInterpolator();
+
+    std::cout << "[test_rfb_core] Running Frame-Gen CLI/Prefs, Pacer & Neural Flow tests...\n";
+    TestFrameGenModeCliPrefsAndInterpolator();
+
+#if TEST_HAS_PERIODIC_ANIM_LEARNER
+    std::cout << "[test_rfb_core] Running Periodic Animation Learner (ANC Loop) tests...\n";
+    TestPeriodicAnimLearner();
+#endif
+
+#ifndef _WIN32
+    std::cout << "[test_rfb_core] Running end-to-end RFB 003.889 + SOCKS5 session test...\n";
+    TestEndToEndRfbSessionOverSocks5();
+#endif
+
+    if (g_failures > 0) {
+        std::cerr << "[test_rfb_core] FAILED (" << g_failures << " failure(s) out of "
+                  << g_checks << " checks)\n";
+        return 1;
+    }
+    std::cout << "[test_rfb_core] ALL " << g_checks << " CHECKS PASSED!\n";
+    return 0;
+}

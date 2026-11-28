@@ -1,0 +1,11 @@
+build/
+mac_mirror_viewer/build/
+__pycache__/
+*.pyc
+*.pyo
+*.o
+*.obj
+*.a
+*.exe
+*.sha256
+.DS_Store
