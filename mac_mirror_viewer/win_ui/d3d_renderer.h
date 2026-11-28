@@ -95,6 +95,7 @@ struct RenderUiState {
     // Seamless In-Place Magic Text Overlay
     bool magic_typing_enabled = true;
     bool magic_helper_connected = false;
+    bool magic_helper_ax_trusted = false;
     MagicOverlayRenderState magic_overlay;
 };
 
@@ -192,6 +193,7 @@ public:
     // Renders background, remote Mac texture, Login Modal / Floating Pill HUD, and vector macOS cursor.
     // Returns true if Present succeeded without occlusion.
     bool RenderFrame(const RenderUiState& state, UiHitRegions* out_regions);
+    float last_magic_advance_fb() const noexcept { return last_magic_advance_fb_; }
 
     uint32_t width() const noexcept { return width_; }
     uint32_t height() const noexcept { return height_; }
@@ -284,6 +286,7 @@ private:
     uint64_t magic_tail_bmp_id_ = 0;
     uint32_t magic_tail_bmp_w_ = 0;
     uint32_t magic_tail_bmp_h_ = 0;
+    float last_magic_advance_fb_ = 0.0f;
 };
 
 }  // namespace mac_mirror

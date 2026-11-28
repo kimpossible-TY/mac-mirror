@@ -2281,14 +2281,60 @@ void TestMagicTypingOverlayAndKeyQueue() {
         CHECK_TRUE(rs.active && rs.composing_utf16 == std::u16string(1, static_cast<char16_t>(0xD558)));  // 하
         CHECK_TRUE(rs.prefer_monospace);
 
-        // Stays solid while keys are pending
+        // Stays solid while keys are pending and across short 300ms inter-word pauses
         CHECK_TRUE(!engine.Tick(1500u, /*pending_keys=*/1u, /*queue_idle_ms=*/0u, 60.0, 10u));
         CHECK_TRUE(engine.active());
-        // Queue drains at fb_gen=10, then new server frame arrives at fb_gen=11 after settle time -> fades out
+        engine.ReportRenderedAdvance(44.0f);
+        // Queue drains at fb_gen=10; stays active during a short 350ms pause between words
         engine.Tick(1510u, 0u, 10u, 60.0, 10u);
-        CHECK_TRUE(engine.Tick(1850u, 0u, 350u, 60.0, 11u));  // starts fade
-        CHECK_TRUE(engine.Tick(1960u, 0u, 460u, 60.0, 11u));  // completes dissolve handoff
+        CHECK_TRUE(!engine.Tick(1470u, 0u, 350u, 60.0, 11u));
+        CHECK_TRUE(engine.active());
+        // After natural settle pause (>= 540ms at 60ms RTT) + server frame -> starts fade & dissolves
+        CHECK_TRUE(engine.Tick(1720u, 0u, 600u, 60.0, 11u));  // starts fade
+        CHECK_TRUE(engine.Tick(1830u, 0u, 710u, 60.0, 11u));  // completes dissolve handoff
         CHECK_TRUE(!engine.active());
+
+        // 4b. Untrusted helper (ax_trusted=false, editable=false, lang=ko) MUST NOT block fallback!
+        MagicTextOverlayEngine fallback_eng;
+        RemoteTextContext untrusted_ctx{};
+        CHECK_TRUE(ParseRemoteTextContextJson(
+            "{\"v\":1,\"ax_trusted\":false,\"editable\":false,\"secure\":false,\"lang\":\"ko\"}",
+            &untrusted_ctx));
+        CHECK_TRUE(untrusted_ctx.connected && !untrusted_ctx.ax_trusted && !untrusted_ctx.editable);
+        fallback_eng.UpdateHelperContext(untrusted_ctx, kW, kH, 2000u);
+        CHECK_TRUE(fallback_eng.language() == InputLanguage::Korean);
+        CHECK_TRUE(!fallback_eng.helper_ax_trusted());
+
+        // Self-calibrating First-Keystroke Caret Lock (no mouse click, no AX caret!):
+        // Key #1 arms probe -> server draws compact glyph dirty rect -> Key #2 activates 0ms overlay!
+        auto probe_dec = fallback_eng.OnPrintableChar('g', 2010u, fb_prev.data(), kW, kH, kStride);
+        CHECK_TRUE(!probe_dec.overlay_active);
+        std::vector<uint8_t> fb_after_key1 = fb_prev;
+        for (uint32_t y = 44; y < 58; ++y) {
+            for (uint32_t x = 80; x < 92; ++x) {
+                size_t off = static_cast<size_t>(y) * kStride + static_cast<size_t>(x) * 4u;
+                fb_after_key1[off + 0] = 0xF0u;
+                fb_after_key1[off + 1] = 0xF0u;
+                fb_after_key1[off + 2] = 0xF0u;
+            }
+        }
+        fallback_eng.ObserveFrameDiff(
+            fb_prev.data(), fb_after_key1.data(), kW, kH, kStride, 2080u, 20u, 78u, 42u, 20u, 20u);
+        auto locked_dec = fallback_eng.OnPrintableChar('k', 2100u, fb_after_key1.data(), kW, kH, kStride);
+        CHECK_TRUE(locked_dec.overlay_active && fallback_eng.active());
+        auto locked_rs = fallback_eng.BuildRenderState(2105u);
+        CHECK_TRUE(locked_rs.caret_origin_x >= 91.0f && locked_rs.caret_origin_x <= 95.0f);
+
+        // Advance carry-over after dissolve: next typing resumes at old_x + rendered_advance!
+        fallback_eng.ReportRenderedAdvance(36.0f);
+        fallback_eng.Tick(2120u, 0u, 10u, 40.0, 20u);
+        fallback_eng.Tick(2700u, 0u, 580u, 40.0, 21u);
+        fallback_eng.Tick(2810u, 0u, 690u, 40.0, 21u);
+        CHECK_TRUE(!fallback_eng.active());
+        auto resume_dec = fallback_eng.OnPrintableChar('s', 2900u, fb_after_key1.data(), kW, kH, kStride);
+        CHECK_TRUE(resume_dec.overlay_active && fallback_eng.active());
+        auto resume_rs = fallback_eng.BuildRenderState(2905u);
+        CHECK_TRUE(resume_rs.caret_origin_x >= locked_rs.caret_origin_x + 34.0f);
     }
 
     // 5. CLI & ui-prefs.json round-trip for magic_typing & helper flags

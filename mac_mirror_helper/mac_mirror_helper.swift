@@ -7,9 +7,9 @@ import Foundation
 // mac-mirror-helper: Lightweight macOS Accessibility & Input Source side-channel daemon.
 //
 // Exposes ONLY non-sensitive metadata (caret rect, input box rect, editable/secure flags,
-// font name/size, and active input language "ko"/"en") as newline-delimited JSON over TCP
-// (default port 5901) so mac-mirror-viewer.exe can align its Magic Text Overlay with
-// pixel accuracy and automatically suppress local echo in password fields.
+// ax_trusted flag, font name/size, and active input language "ko"/"en") as newline-delimited
+// JSON over TCP (default port 5901) so mac-mirror-viewer.exe can align its Magic Text Overlay
+// with pixel accuracy and automatically suppress local echo in password fields.
 //
 // Privacy guarantee: NEVER reads or transmits AXValue or typed text content.
 
@@ -22,6 +22,7 @@ struct RectPayload: Equatable {
 }
 
 struct TextContextSnapshot: Equatable {
+    var axTrusted: Bool = false
     var editable: Bool = false
     var secure: Bool = false
     var multiline: Bool = false
@@ -63,6 +64,7 @@ struct TextContextSnapshot: Equatable {
 
         return "{"
             + "\"v\":1,"
+            + "\"ax_trusted\":\(axTrusted ? "true" : "false"),"
             + "\"editable\":\(editable ? "true" : "false"),"
             + "\"secure\":\(secure ? "true" : "false"),"
             + "\"multiline\":\(multiline ? "true" : "false"),"
@@ -82,6 +84,7 @@ struct TextContextSnapshot: Equatable {
 
 final class AccessibilityInspector {
     private let systemWide = AXUIElementCreateSystemWide()
+    private var enabledManualAxPids: Set<pid_t> = []
     private let editableRoles: Set<String> = [
         "AXTextField",
         "AXTextArea",
@@ -103,32 +106,55 @@ final class AccessibilityInspector {
             snap.scale = 1.0
         }
 
-        // Active macOS input source ("ko" vs "en")
+        // Active macOS input source ("ko" vs "en") works even without Accessibility trust
         snap.lang = queryInputLanguage()
 
         // macOS global Secure Event Input catches sudo, Keychain, and browser password fields
-        let globalSecure = IsSecureEventInputEnabled()
-        if globalSecure {
+        if IsSecureEventInputEnabled() {
             snap.secure = true
             snap.editable = false
             snap.role = "SecureEventInput"
             return snap
         }
 
-        guard AXIsProcessTrusted() else {
+        let trusted = AXIsProcessTrusted()
+        snap.axTrusted = trusted
+        guard trusted else {
             return snap
         }
 
-        var focusedRef: CFTypeRef?
-        let focusedErr = AXUIElementCopyAttributeValue(
-            systemWide, kAXFocusedUIElementAttribute as CFString, &focusedRef)
-        guard focusedErr == .success, let rawFocused = focusedRef else {
+        // Enable Chromium/Electron accessibility tree lazily for the frontmost app
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        var el: AXUIElement? = nil
+
+        if let pid = frontApp?.processIdentifier, pid > 0 {
+            let appEl = AXUIElementCreateApplication(pid)
+            if !enabledManualAxPids.contains(pid) {
+                enabledManualAxPids.insert(pid)
+                _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+                _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            }
+            var appFocusedRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &appFocusedRef) == .success,
+               let raw = appFocusedRef {
+                el = (raw as! AXUIElement)
+            }
+        }
+
+        if el == nil {
+            var focusedRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+               let raw = focusedRef {
+                el = (raw as! AXUIElement)
+            }
+        }
+
+        guard let focused = el else {
             return snap
         }
-        let el = rawFocused as! AXUIElement
 
-        let role = copyStringAttr(el, kAXRoleAttribute) ?? ""
-        let subrole = copyStringAttr(el, kAXSubroleAttribute) ?? ""
+        let role = copyStringAttr(focused, kAXRoleAttribute) ?? ""
+        let subrole = copyStringAttr(focused, kAXSubroleAttribute) ?? ""
         snap.role = role
 
         if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
@@ -138,22 +164,26 @@ final class AccessibilityInspector {
         }
 
         var valueSettable = DarwinBoolean(false)
-        let settableErr = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &valueSettable)
+        let settableErr = AXUIElementIsAttributeSettable(focused, kAXValueAttribute as CFString, &valueSettable)
         let isSettableValue = (settableErr == .success && valueSettable.boolValue)
 
         var rangeSettable = DarwinBoolean(false)
-        let rangeErr = AXUIElementIsAttributeSettable(el, kAXSelectedTextRangeAttribute as CFString, &rangeSettable)
+        let rangeErr = AXUIElementIsAttributeSettable(focused, kAXSelectedTextRangeAttribute as CFString, &rangeSettable)
         let isSettableRange = (rangeErr == .success && rangeSettable.boolValue)
 
-        let editable = editableRoles.contains(role) || isSettableValue || (role == "AXWebArea" && isSettableRange)
+        var markerSettable = DarwinBoolean(false)
+        let markerErr = AXUIElementIsAttributeSettable(focused, "AXSelectedTextMarkerRange" as CFString, &markerSettable)
+        let isSettableMarker = (markerErr == .success && markerSettable.boolValue)
+
+        let editable = editableRoles.contains(role) || isSettableValue || isSettableRange || isSettableMarker
         snap.editable = editable
         if !editable {
             return snap
         }
 
         // Element bounding box
-        if let pos = copyPointAttr(el, kAXPositionAttribute),
-           let sz = copySizeAttr(el, kAXSizeAttribute),
+        if let pos = copyPointAttr(focused, kAXPositionAttribute),
+           let sz = copySizeAttr(focused, kAXSizeAttribute),
            sz.width > 2, sz.height > 2 {
             snap.box = RectPayload(
                 x: Double(pos.x),
@@ -164,13 +194,12 @@ final class AccessibilityInspector {
         }
         snap.multiline = (role == "AXTextArea") || (snap.box.valid && snap.box.h > 46.0)
 
-        // Selected text range & caret bounds
-        if let selRange = copyRangeAttr(el, kAXSelectedTextRangeAttribute) {
+        // Selected text range & caret bounds (standard AXSelectedTextRange)
+        if let selRange = copyRangeAttr(focused, kAXSelectedTextRangeAttribute) {
             snap.hasSelection = selRange.length > 0
 
-            // Query zero-length caret range first
             var zeroRange = CFRange(location: selRange.location, length: 0)
-            if let caretRect = copyBoundsForRange(el, range: &zeroRange), caretRect.height > 4 {
+            if let caretRect = copyBoundsForRange(focused, range: &zeroRange), caretRect.height > 4 {
                 snap.caret = RectPayload(
                     x: Double(caretRect.origin.x),
                     y: Double(caretRect.origin.y),
@@ -178,9 +207,8 @@ final class AccessibilityInspector {
                     h: Double(caretRect.height),
                     valid: true)
             } else if selRange.location > 0 {
-                // Fallback: query previous character glyph bounds and take its right edge
                 var prevRange = CFRange(location: selRange.location - 1, length: 1)
-                if let prevRect = copyBoundsForRange(el, range: &prevRange), prevRect.height > 4 {
+                if let prevRect = copyBoundsForRange(focused, range: &prevRange), prevRect.height > 4 {
                     snap.caret = RectPayload(
                         x: Double(prevRect.origin.x + prevRect.width),
                         y: Double(prevRect.origin.y),
@@ -190,12 +218,36 @@ final class AccessibilityInspector {
                 }
             }
 
-            // Best-effort font size & family metadata (never reads text characters)
             let fontLoc = max(0, selRange.location > 0 ? selRange.location - 1 : 0)
             var fontRange = CFRange(location: fontLoc, length: 1)
-            if let (fName, fSize) = copyFontMetadataForRange(el, range: &fontRange) {
+            if let (fName, fSize) = copyFontMetadataForRange(focused, range: &fontRange) {
                 snap.fontFamily = fName
                 snap.fontSize = fSize
+            }
+        }
+
+        // WebKit / Chromium contenteditable fallback: AXSelectedTextMarkerRange -> AXBoundsForTextMarkerRange
+        if !snap.caret.valid {
+            var markerRangeRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(focused, "AXSelectedTextMarkerRange" as CFString, &markerRangeRef) == .success,
+               let mr = markerRangeRef {
+                var rectRef: CFTypeRef?
+                if AXUIElementCopyParameterizedAttributeValue(
+                    focused, "AXBoundsForTextMarkerRange" as CFString, mr, &rectRef) == .success,
+                   let rawRect = rectRef, CFGetTypeID(rawRect) == AXValueGetTypeID() {
+                    var rect = CGRect.zero
+                    if AXValueGetValue(rawRect as! AXValue, .cgRect, &rect), rect.height > 4 {
+                        if rect.width > 6 {
+                            snap.hasSelection = true
+                        }
+                        snap.caret = RectPayload(
+                            x: Double(rect.origin.x),
+                            y: Double(rect.origin.y),
+                            w: max(1.0, Double(min(rect.width, 3.0))),
+                            h: Double(rect.height),
+                            valid: true)
+                    }
+                }
             }
         }
 
@@ -306,11 +358,8 @@ func isAllowedClientIPv4(_ addr: in_addr) -> Bool {
     let ip = UInt32(bigEndian: addr.s_addr)
     let b0 = (ip >> 24) & 0xFF
     let b1 = (ip >> 16) & 0xFF
-    // 127.0.0.0/8 loopback
     if b0 == 127 { return true }
-    // 100.64.0.0/10 Tailscale CGNAT
     if b0 == 100 && (b1 >= 64 && b1 <= 127) { return true }
-    // RFC1918 private LAN (10/8, 172.16/12, 192.168/16)
     if b0 == 10 { return true }
     if b0 == 172 && (b1 >= 16 && b1 <= 31) { return true }
     if b0 == 192 && b1 == 168 { return true }
@@ -371,7 +420,6 @@ func createListeningSocket(bindAddr: String, port: UInt16) -> Int32 {
         return -1
     }
 
-    // Set listen socket non-blocking for clean polling loop
     let flags = fcntl(fd, F_GETFL, 0)
     if flags >= 0 {
         _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
@@ -467,7 +515,6 @@ var lastSnap: TextContextSnapshot? = nil
 var lastHeartbeat = Date()
 
 while true {
-    // 1. Accept any pending clients
     while true {
         var clientAddr = sockaddr_in()
         var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -492,7 +539,6 @@ while true {
         }
         clients.append(cfd)
 
-        // Immediately push current snapshot on connect
         let snap = inspector.captureSnapshot()
         lastSnap = snap
         lastHeartbeat = Date()
@@ -504,13 +550,11 @@ while true {
     }
 
     if clients.isEmpty {
-        // Sleep peacefully when no viewer is connected (near-0% CPU)
         var pfd = pollfd(fd: listenFd, events: Int16(POLLIN), revents: 0)
         _ = Darwin.poll(&pfd, 1, 250)
         continue
     }
 
-    // 2. Check for disconnected clients (non-blocking peek)
     var aliveClients: [Int32] = []
     aliveClients.reserveCapacity(clients.count)
     for cfd in clients {
@@ -529,7 +573,6 @@ while true {
         continue
     }
 
-    // 3. Capture current Accessibility + Input Source snapshot and broadcast on change or 1s heartbeat
     let snap = inspector.captureSnapshot()
     let now = Date()
     let changed = (lastSnap != snap)
@@ -551,6 +594,5 @@ while true {
         clients = nextAlive
     }
 
-    // ~28 Hz polling while viewer is connected
-    usleep(35_000)
+    usleep(30_000)
 }

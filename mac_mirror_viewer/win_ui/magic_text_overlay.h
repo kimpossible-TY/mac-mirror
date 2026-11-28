@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,7 @@ struct MagicOverlayRenderState {
     float line_height = 20.0f;
     float box_left = 0.0f;
     float box_right = 0.0f;
+    float max_advance_fb = 0.0f;  // Widest typed extent so far (covers backspaced delayed glyphs)
 
     // Matched style sampled from clean pre-typing framebuffer (+ optional Mac helper)
     float font_size_fb = 15.0f;
@@ -83,10 +85,10 @@ struct DetectedCaretRect {
     float h = 0.0f;
 };
 
-// Classifies whether an RFB RichCursor bitmap represents a text I-beam cursor.
+// Classifies whether an RFB RichCursor bitmap represents a text I-beam cursor (1x or 2x Retina).
 inline bool ClassifyIBeamCursor(const CursorState& cursor) noexcept {
     if (!cursor.has_server_cursor || cursor.cursor_is_blank ||
-        cursor.width < 3 || cursor.height < 10 || cursor.width > 64 || cursor.height > 96) {
+        cursor.width < 3 || cursor.height < 10 || cursor.width > 96 || cursor.height > 128) {
         return false;
     }
     const size_t expected = static_cast<size_t>(cursor.width) * cursor.height * 4u;
@@ -120,22 +122,22 @@ inline bool ClassifyIBeamCursor(const CursorState& cursor) noexcept {
 
     const int bw = max_x - min_x + 1;
     const int bh = max_y - min_y + 1;
-    // I-beam is tall and relatively narrow (e.g. 9x19 at 1x, 18x38 at 2x).
-    if (bh < 11 || bh > 64 || bw < 3 || bw > 28) {
+    // I-beam is tall and relatively narrow (e.g. 9x19 at 1x, 18x38 or 24x48 at 2x Retina).
+    if (bh < 11 || bh > 80 || bw < 3 || bw > 40) {
         return false;
     }
-    if (static_cast<float>(bh) < static_cast<float>(bw) * 1.35f) {
+    if (static_cast<float>(bh) < static_cast<float>(bw) * 1.25f) {
         return false;
     }
 
     // Hotspot on macOS I-beam sits near the center of the glyph, NOT top-left like arrow pointers.
     const float rel_hx = static_cast<float>(static_cast<int>(cursor.hotspot_x) - min_x) / static_cast<float>(bw);
     const float rel_hy = static_cast<float>(static_cast<int>(cursor.hotspot_y) - min_y) / static_cast<float>(bh);
-    if (rel_hx < 0.15f || rel_hx > 0.85f || rel_hy < 0.18f || rel_hy > 0.82f) {
+    if (rel_hx < 0.15f || rel_hx > 0.85f || rel_hy < 0.15f || rel_hy > 0.85f) {
         return false;
     }
 
-    // Middle vertical stem should be narrow (<= 68% of bounding width and consistent across middle rows).
+    // Middle vertical stem should be narrower than full width and continuous across middle rows.
     const int mid_top = min_y + bh / 4;
     const int mid_bot = max_y - bh / 4;
     int mid_rows = 0;
@@ -151,7 +153,7 @@ inline bool ClassifyIBeamCursor(const CursorState& cursor) noexcept {
         return false;
     }
     const float avg_mid_w = static_cast<float>(mid_sum) / static_cast<float>(mid_rows);
-    if (avg_mid_w > static_cast<float>(bw) * 0.72f || avg_mid_w > 10.0f) {
+    if (avg_mid_w > static_cast<float>(bw) * 0.75f || avg_mid_w > 18.0f) {
         return false;
     }
 
@@ -159,7 +161,7 @@ inline bool ClassifyIBeamCursor(const CursorState& cursor) noexcept {
 }
 
 // Scans a small ROI around (anchor_x, anchor_y) comparing prev_fb vs curr_fb
-// to detect a blinking vertical text caret (1..4 px wide, 10..56 px tall).
+// to detect a blinking vertical text caret (1..5 px wide, 10..56 px tall).
 inline DetectedCaretRect DetectBlinkingCaretInRoi(const uint8_t* prev_bgra,
                                                   const uint8_t* curr_bgra,
                                                   uint32_t fb_w,
@@ -172,8 +174,8 @@ inline DetectedCaretRect DetectBlinkingCaretInRoi(const uint8_t* prev_bgra,
         return out;
     }
 
-    constexpr int kHalfW = 48;
-    constexpr int kHalfH = 30;
+    constexpr int kHalfW = 56;
+    constexpr int kHalfH = 34;
     const int x0 = std::max(0, static_cast<int>(anchor_x) - kHalfW);
     const int x1 = std::min(static_cast<int>(fb_w) - 1, static_cast<int>(anchor_x) + kHalfW);
     const int y0 = std::max(0, static_cast<int>(anchor_y) - kHalfH);
@@ -200,7 +202,7 @@ inline DetectedCaretRect DetectBlinkingCaretInRoi(const uint8_t* prev_bgra,
             const int db = std::abs(static_cast<int>(curr_bgra[off + 0]) - static_cast<int>(prev_bgra[off + 0]));
             const int dg = std::abs(static_cast<int>(curr_bgra[off + 1]) - static_cast<int>(prev_bgra[off + 1]));
             const int dr = std::abs(static_cast<int>(curr_bgra[off + 2]) - static_cast<int>(prev_bgra[off + 2]));
-            if (dr + dg + db >= 45) {
+            if (dr + dg + db >= 40) {
                 ++total_changed;
                 ++col_changed;
                 if (cur_run == 0) cur_y0 = y;
@@ -224,18 +226,83 @@ inline DetectedCaretRect DetectBlinkingCaretInRoi(const uint8_t* prev_bgra,
             best_col_y0 = max_y0;
             best_col_y1 = max_y1;
         }
-        // Bail early if a large area changed (scroll/window move, not a blinking caret).
-        if (total_changed > 280 || active_cols > 5) {
+        if (total_changed > 320 || active_cols > 6) {
             return out;
         }
     }
 
-    if (best_col_x >= 0 && best_col_run >= 10 && best_col_run <= 56 && active_cols >= 1 && active_cols <= 4) {
+    if (best_col_x >= 0 && best_col_run >= 10 && best_col_run <= 58 && active_cols >= 1 && active_cols <= 5) {
         out.valid = true;
         out.x = static_cast<float>(best_col_x);
         out.y = static_cast<float>(best_col_y0);
         out.h = static_cast<float>(best_col_y1 - best_col_y0 + 1);
     }
+    return out;
+}
+
+// Self-calibrating First-Keystroke Caret Lock:
+// When a compact dirty rectangle arrives right after a printable keypress (e.g. after Cmd+L,
+// Cmd+K, Tab, Enter, or in Electron/Terminal apps where AX didn't expose caret bounds),
+// extracts the exact newly-drawn glyph bounds and locks the caret at its right edge!
+inline DetectedCaretRect DetectTypedGlyphCaretInDirtyRect(const uint8_t* prev_bgra,
+                                                          const uint8_t* curr_bgra,
+                                                          uint32_t fb_w,
+                                                          uint32_t fb_h,
+                                                          uint32_t stride_bytes,
+                                                          uint32_t dirty_x,
+                                                          uint32_t dirty_y,
+                                                          uint32_t dirty_w,
+                                                          uint32_t dirty_h) noexcept {
+    DetectedCaretRect out{};
+    if (!prev_bgra || !curr_bgra || fb_w < 16 || fb_h < 16 || stride_bytes < fb_w * 4u) {
+        return out;
+    }
+    if (dirty_w == 0 || dirty_h == 0 || dirty_w > 180 || dirty_h > 84) {
+        return out;
+    }
+    const uint32_t x0 = std::min(dirty_x, fb_w);
+    const uint32_t y0 = std::min(dirty_y, fb_h);
+    const uint32_t x1 = std::min(fb_w, x0 + dirty_w);
+    const uint32_t y1 = std::min(fb_h, y0 + dirty_h);
+    if (x1 <= x0 + 2u || y1 <= y0 + 5u) return out;
+
+    uint32_t min_x = x1;
+    uint32_t max_x = 0;
+    uint32_t min_y = y1;
+    uint32_t max_y = 0;
+    uint32_t changed = 0;
+
+    for (uint32_t y = y0; y < y1; ++y) {
+        for (uint32_t x = x0; x < x1; ++x) {
+            const size_t off = static_cast<size_t>(y) * stride_bytes + static_cast<size_t>(x) * 4u;
+            const int db = std::abs(static_cast<int>(curr_bgra[off + 0]) - static_cast<int>(prev_bgra[off + 0]));
+            const int dg = std::abs(static_cast<int>(curr_bgra[off + 1]) - static_cast<int>(prev_bgra[off + 1]));
+            const int dr = std::abs(static_cast<int>(curr_bgra[off + 2]) - static_cast<int>(prev_bgra[off + 2]));
+            if (dr + dg + db >= 45) {
+                ++changed;
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
+            }
+        }
+    }
+
+    if (changed < 6u || changed > 2000u || max_x < min_x || max_y < min_y) {
+        return out;
+    }
+    const uint32_t gw = max_x - min_x + 1u;
+    const uint32_t gh = max_y - min_y + 1u;
+    if (gw < 2u || gw > 84u || gh < 7u || gh > 58u) {
+        return out;
+    }
+
+    out.valid = true;
+    out.x = static_cast<float>(std::min<uint32_t>(fb_w - 4u, max_x + 2u));
+    const float padded_h = std::clamp(static_cast<float>(gh) * 1.25f, 14.0f, 54.0f);
+    const float center_y = static_cast<float>(min_y + max_y) * 0.5f;
+    out.y = std::max(0.0f, center_y - padded_h * 0.5f);
+    out.h = padded_h;
     return out;
 }
 
@@ -259,9 +326,9 @@ inline SampledInputStyle SampleInputStyleFromFramebuffer(const uint8_t* pixels_b
     const int y0 = std::clamp(static_cast<int>(std::floor(line_top)), 0, static_cast<int>(fb_h) - 1);
     const int y1 = std::clamp(static_cast<int>(std::ceil(line_top + line_h)), y0 + 1, static_cast<int>(fb_h));
 
-    // 1. Dominant background color via quantized 5x5x5 RGB bucket voting around the caret
+    // 1. Dominant background color via quantized 8x8x8 RGB bucket voting around the caret
     //    (skipping [-2..+2] around caret_x so the caret line itself is excluded).
-    constexpr int kBins = 8;  // 8x8x8 = 512 buckets (32-level quantization)
+    constexpr int kBins = 8;
     std::array<uint32_t, kBins * kBins * kBins> counts{};
     std::array<uint64_t, kBins * kBins * kBins> sum_r{};
     std::array<uint64_t, kBins * kBins * kBins> sum_g{};
@@ -346,9 +413,8 @@ inline SampledInputStyle SampleInputStyleFromFramebuffer(const uint8_t* pixels_b
     if (hint_box_right > caret_x + 24.0f) {
         style.box_right_fb = std::min(max_fb_right, hint_box_right);
     } else {
-        // Scan rightward along the top margin of the text line to locate a container edge/border.
         const int scan_y = std::clamp(y0 + 1, 0, static_cast<int>(fb_h) - 1);
-        const int scan_limit = std::min(static_cast<int>(fb_w) - 4, cx + 520);
+        const int scan_limit = std::min(static_cast<int>(fb_w) - 4, cx + 560);
         int edge_x = scan_limit;
         int consecutive_diff = 0;
         for (int x = cx + 6; x < scan_limit; ++x) {
@@ -366,7 +432,7 @@ inline SampledInputStyle SampleInputStyleFromFramebuffer(const uint8_t* pixels_b
                 consecutive_diff = 0;
             }
         }
-        style.box_right_fb = static_cast<float>(std::max(cx + 80, std::min(edge_x, static_cast<int>(fb_w) - 4)));
+        style.box_right_fb = static_cast<float>(std::max(cx + 96, std::min(edge_x, static_cast<int>(fb_w) - 4)));
     }
 
     // 4. Capture right-side text strip if non-background text exists immediately right of caret.
@@ -436,12 +502,16 @@ inline bool FontFamilyLooksMonospace(const std::string& family) noexcept {
 
 // Hybrid Magic Text Overlay controller:
 // Combines Mac Accessibility helper telemetry (exact caret, box, font, secure flag,
-// authoritative ko/en language) with automatic client-side fallback (RichCursor I-beam
-// classification + blinking caret pixel diff detector + framebuffer color sampling).
+// authoritative ko/en language) with seamless client-side fallbacks:
+//   1. RichCursor I-beam click anchor,
+//   2. Blinking caret pixel diff detector around ANY recent click,
+//   3. Self-calibrating First-Keystroke Caret Lock (locks onto key #1's glyph rect
+//      so key #2+ runs at 0ms even in Electron/Chrome/Terminal or shortcut-focused inputs!).
 class MagicTextOverlayEngine {
 public:
-    static constexpr uint64_t kClickAnchorTtlMs = 25000u;
-    static constexpr uint64_t kVisualCaretTtlMs = 12000u;
+    static constexpr uint64_t kClickAnchorTtlMs = 45000u;
+    static constexpr uint64_t kVisualCaretTtlMs = 30000u;
+    static constexpr uint64_t kProbeKeyWindowMs = 800u;
     static constexpr uint64_t kFadeDurationMs   = 90u;
 
     void SetEnabled(bool enabled) {
@@ -453,11 +523,11 @@ public:
     bool enabled() const noexcept { return enabled_; }
     bool active() const noexcept { return active_; }
     bool helper_connected() const noexcept { return helper_ctx_.connected; }
+    bool helper_ax_trusted() const noexcept { return helper_ctx_.connected && helper_ctx_.ax_trusted; }
     InputLanguage language() const noexcept { return typing_.language(); }
 
     void ToggleLanguageLocal() noexcept {
         typing_.ToggleLanguage();
-        // Suppress helper language overwrite briefly while Ctrl+Space is in flight to Mac
         ignore_helper_lang_until_ms_ = last_tick_ms_ + 450u;
     }
 
@@ -466,6 +536,15 @@ public:
     }
 
     bool cursor_is_ibeam() const noexcept { return cursor_is_ibeam_; }
+
+    // Called by D3DRenderer after measuring DirectWrite layout width (converted to fb pixels).
+    void ReportRenderedAdvance(float advance_fb) noexcept {
+        if (!active_) return;
+        last_rendered_advance_fb_ = std::max(0.0f, advance_fb);
+        if (last_rendered_advance_fb_ > max_rendered_advance_fb_) {
+            max_rendered_advance_fb_ = last_rendered_advance_fb_;
+        }
+    }
 
     void UpdateHelperContext(const RemoteTextContext& ctx,
                              uint32_t fb_w,
@@ -480,77 +559,100 @@ public:
             return;
         }
 
-        // Security-first: immediately suppress and dismiss in any password / secure input field!
+        // Security-first: ALWAYS suppress and dismiss in any password / secure input field!
         if (ctx.secure) {
             Dismiss();
             has_click_anchor_ = false;
+            has_ibeam_click_ = false;
             has_visual_caret_ = false;
+            has_probe_key_ = false;
             return;
         }
 
-        // Sync authoritative macOS input source language when not mid-toggle
+        // Sync authoritative macOS input source language (works even when ax_trusted == false!)
         if (ctx.lang_known && now_ms >= ignore_helper_lang_until_ms_) {
             const InputLanguage mac_lang = ctx.is_korean ? InputLanguage::Korean : InputLanguage::English;
             if (typing_.language() != mac_lang) {
                 typing_.SetLanguage(mac_lang);
             }
         }
-
-        // If user moved focus away from any editable field while idle, clear fallback anchors
-        if (!ctx.editable && !active_) {
-            has_click_anchor_ = false;
-            has_visual_caret_ = false;
-        }
     }
 
     // Called on left mouse button down in remote framebuffer coordinates.
+    // Records click position even if I-beam wasn't seen yet, so blinking-caret detection
+    // can still lock on in Terminal / VS Code / Chrome / Electron!
     void OnRemoteLeftClick(uint16_t rx, uint16_t ry, uint64_t now_ms) {
         last_tick_ms_ = now_ms;
         Dismiss();
 
-        const bool helper_editable_hit =
-            helper_ctx_.connected && !helper_ctx_.secure && helper_ctx_.editable;
-        if (cursor_is_ibeam_ || helper_editable_hit) {
-            has_click_anchor_ = true;
-            click_anchor_x_ = static_cast<float>(rx);
-            click_anchor_y_ = static_cast<float>(ry);
-            click_anchor_ms_ = now_ms;
-            has_visual_caret_ = false;
-        } else {
-            has_click_anchor_ = false;
-            has_visual_caret_ = false;
-        }
+        has_click_anchor_ = true;
+        click_anchor_x_ = static_cast<float>(rx);
+        click_anchor_y_ = static_cast<float>(ry);
+        click_anchor_ms_ = now_ms;
+        has_ibeam_click_ = cursor_is_ibeam_ ||
+                           (helper_ctx_.connected && helper_ctx_.ax_trusted &&
+                            !helper_ctx_.secure && helper_ctx_.editable);
+        has_visual_caret_ = false;
+        has_probe_key_ = false;
     }
 
     // Called on pointer/wheel/command barriers that invalidate in-place text continuity.
     void OnBarrier(uint64_t now_ms) {
         last_tick_ms_ = now_ms;
         Dismiss();
+        // Keep last_click_anchor_ cleared on major navigation barriers so stale positions aren't reused
+        has_visual_caret_ = false;
+        has_probe_key_ = false;
     }
 
-    // Called on each framebuffer diff to passively lock onto a blinking caret in fallback mode.
+    // Called on each framebuffer diff to lock onto either:
+    //  (a) a blinking vertical caret near the last mouse click, OR
+    //  (b) the newly-drawn glyph of key #1 right after a printable keypress (First-Keystroke Lock).
     void ObserveFrameDiff(const uint8_t* prev_bgra,
                           const uint8_t* curr_bgra,
                           uint32_t fb_w,
                           uint32_t fb_h,
                           uint32_t stride_bytes,
                           uint64_t now_ms,
-                          uint64_t fb_gen) {
+                          uint64_t fb_gen,
+                          uint32_t dirty_x = 0,
+                          uint32_t dirty_y = 0,
+                          uint32_t dirty_w = 0,
+                          uint32_t dirty_h = 0) {
         last_tick_ms_ = now_ms;
         fb_w_ = fb_w;
         fb_h_ = fb_h;
         latest_fb_gen_ = fb_gen;
 
         if (!enabled_ || active_) return;
-        if (helper_ctx_.connected && (helper_ctx_.secure || helper_ctx_.caret_valid)) return;
-        if (!has_click_anchor_ || now_ms > click_anchor_ms_ + kClickAnchorTtlMs) return;
+        if (helper_ctx_.connected && helper_ctx_.secure) return;
+        if (helper_ctx_.connected && helper_ctx_.ax_trusted && helper_ctx_.editable && helper_ctx_.caret_valid) {
+            return;
+        }
 
-        DetectedCaretRect found = DetectBlinkingCaretInRoi(
-            prev_bgra, curr_bgra, fb_w, fb_h, stride_bytes, click_anchor_x_, click_anchor_y_);
-        if (found.valid) {
-            has_visual_caret_ = true;
-            visual_caret_ = found;
-            visual_caret_ms_ = now_ms;
+        // 1. Self-calibrating First-Keystroke Caret Lock (works after Cmd+L/Cmd+K/Tab/Enter too!)
+        if (has_probe_key_ && now_ms <= probe_key_ms_ + kProbeKeyWindowMs &&
+            dirty_w > 0 && dirty_h > 0) {
+            DetectedCaretRect glyph_caret = DetectTypedGlyphCaretInDirtyRect(
+                prev_bgra, curr_bgra, fb_w, fb_h, stride_bytes, dirty_x, dirty_y, dirty_w, dirty_h);
+            if (glyph_caret.valid) {
+                has_visual_caret_ = true;
+                visual_caret_ = glyph_caret;
+                visual_caret_ms_ = now_ms;
+                has_probe_key_ = false;
+                return;
+            }
+        }
+
+        // 2. Blinking vertical caret detector around ANY recent left-click
+        if (has_click_anchor_ && now_ms <= click_anchor_ms_ + kClickAnchorTtlMs) {
+            DetectedCaretRect found = DetectBlinkingCaretInRoi(
+                prev_bgra, curr_bgra, fb_w, fb_h, stride_bytes, click_anchor_x_, click_anchor_y_);
+            if (found.valid) {
+                has_visual_caret_ = true;
+                visual_caret_ = found;
+                visual_caret_ms_ = now_ms;
+            }
         }
     }
 
@@ -576,11 +678,14 @@ public:
 
         if (!active_) {
             if (!TryActivate(now_ms, clean_fb_bgra, fb_w, fb_h, stride_bytes)) {
+                // Arm First-Keystroke Caret Lock so key #1's dirty rect calibrates key #2+!
+                has_probe_key_ = true;
+                probe_key_ms_ = now_ms;
                 return decision;
             }
         }
 
-        // Cancel any in-progress dissolve fade because user resumed typing
+        has_probe_key_ = false;
         fading_out_ = false;
         opacity_ = 1.0f;
         last_edit_ms_ = now_ms;
@@ -614,8 +719,6 @@ public:
 
         LocalEchoBackspaceResult bs = typing_.ProcessBackspace();
         if (bs.kind == LocalEchoBackspaceResult::Kind::BeyondLocalBuffer) {
-            // User is deleting text that existed BEFORE the Magic Overlay appeared.
-            // Dismiss smoothly so the remote deletion is visible directly.
             Dismiss();
             decision.overlay_active = false;
             decision.send_backspace_tap = true;
@@ -625,7 +728,7 @@ public:
         decision.overlay_active = true;
         decision.try_cancel_group = bs.allow_local_cancel && (bs.group_id != 0);
         decision.cancel_group_id = bs.group_id;
-        decision.send_backspace_tap = true;  // Caller skips sending if TryCancel succeeds!
+        decision.send_backspace_tap = true;
         return decision;
     }
 
@@ -652,15 +755,15 @@ public:
             queue_drained_fb_gen_ = current_fb_gen;
         }
 
-        // Wait until the remote Mac has received all queued keys and rendered at least one frame
-        // after RTT (with a clean hard cap so the overlay never sticks forever on a static frame).
+        // Wait a natural inter-word pause (480..950ms) after the last keystroke + queue drain
+        // so typing consecutive words stays inside ONE rock-steady 0ms overlay session!
         const double safe_rtt = std::clamp(rtt_ms, 20.0, 350.0);
-        const uint64_t min_idle_ms = static_cast<uint64_t>(std::clamp(safe_rtt * 1.4 + 160.0, 220.0, 620.0));
+        const uint64_t min_idle_ms = static_cast<uint64_t>(std::clamp(safe_rtt * 2.0 + 420.0, 480.0, 950.0));
         const uint64_t edit_idle_ms = (now_ms >= last_edit_ms_) ? (now_ms - last_edit_ms_) : 0u;
         const bool server_frame_arrived = (current_fb_gen > queue_drained_fb_gen_);
         const bool ready_to_handoff =
             (edit_idle_ms >= min_idle_ms && queue_idle_ms >= min_idle_ms && server_frame_arrived) ||
-            (edit_idle_ms >= min_idle_ms + 320u && queue_idle_ms >= min_idle_ms + 240u);
+            (edit_idle_ms >= min_idle_ms + 360u && queue_idle_ms >= min_idle_ms + 280u);
 
         if (!fading_out_) {
             if (ready_to_handoff) {
@@ -673,9 +776,21 @@ public:
 
         const uint64_t fade_elapsed = (now_ms >= fade_start_ms_) ? (now_ms - fade_start_ms_) : 0u;
         if (fade_elapsed >= kFadeDurationMs) {
-            // Preserve estimated caret anchor for seamless continuation if user resumes typing.
-            if (has_click_anchor_) {
-                click_anchor_ms_ = now_ms;
+            // Advance fallback caret right to the end of what we just typed so resuming
+            // typing on the same line after a pause picks up at the exact pixel!
+            if (last_rendered_advance_fb_ > 1.0f && fb_w_ > 16u) {
+                const float next_x = std::min(static_cast<float>(fb_w_ - 8u),
+                                              caret_origin_x_ + last_rendered_advance_fb_);
+                has_visual_caret_ = true;
+                visual_caret_.valid = true;
+                visual_caret_.x = next_x;
+                visual_caret_.y = line_top_;
+                visual_caret_.h = line_height_;
+                visual_caret_ms_ = now_ms;
+                if (has_click_anchor_) {
+                    click_anchor_x_ = next_x;
+                    click_anchor_ms_ = now_ms;
+                }
             }
             Dismiss();
             return true;
@@ -700,6 +815,7 @@ public:
         out.line_height = line_height_;
         out.box_left = box_left_;
         out.box_right = box_right_;
+        out.max_advance_fb = max_rendered_advance_fb_;
         out.font_size_fb = font_size_fb_;
         out.prefer_monospace = prefer_monospace_;
         out.bg_color = bg_color_;
@@ -721,6 +837,8 @@ public:
         fading_out_ = false;
         opacity_ = 0.0f;
         queue_drained_fb_gen_ = 0;
+        last_rendered_advance_fb_ = 0.0f;
+        max_rendered_advance_fb_ = 0.0f;
         typing_.Clear();
         has_right_tail_ = false;
         tail_bgra_.clear();
@@ -729,7 +847,7 @@ public:
     }
 
 private:
-    static constexpr uint32_t kActiveCancelHoldMs = 32u;
+    static constexpr uint32_t kActiveCancelHoldMs = 24u;
 
     bool TryActivate(uint64_t now_ms,
                      const uint8_t* clean_fb_bgra,
@@ -755,28 +873,35 @@ private:
                              : 1.0f;
 
         if (helper_ctx_.connected) {
-            if (helper_ctx_.secure || !helper_ctx_.editable || helper_ctx_.has_selection) {
+            if (helper_ctx_.secure) {
                 return false;
             }
-            mono = FontFamilyLooksMonospace(helper_ctx_.font_family);
-            if (helper_ctx_.box_valid) {
-                box_left = std::clamp(helper_ctx_.box_x * sx, 0.0f, static_cast<float>(fb_w - 4u));
-                box_right_hint = std::clamp((helper_ctx_.box_x + helper_ctx_.box_w) * sx - 4.0f,
-                                            box_left + 20.0f,
-                                            static_cast<float>(fb_w - 4u));
-            }
-            if (helper_ctx_.caret_valid && helper_ctx_.caret_h > 4.0f) {
-                anchor_x = std::clamp(helper_ctx_.caret_x * sx, 2.0f, static_cast<float>(fb_w - 8u));
-                line_top = std::clamp(helper_ctx_.caret_y * sy, 0.0f, static_cast<float>(fb_h - 8u));
-                line_h = std::clamp(helper_ctx_.caret_h * sy, 12.0f, 64.0f);
-                found_location = true;
-            }
-            if (helper_ctx_.font_size > 5.0f) {
-                font_px = std::clamp(helper_ctx_.font_size * sy, 10.0f, 52.0f);
+            // Only use Helper geometry when AX is actually trusted and reports an editable element;
+            // NEVER block client fallback when ax_trusted==false or Electron/Terminal lacks AX info!
+            if (helper_ctx_.ax_trusted && helper_ctx_.editable) {
+                if (helper_ctx_.has_selection) {
+                    return false;  // Let the first replacement keystroke clear the selection cleanly
+                }
+                mono = FontFamilyLooksMonospace(helper_ctx_.font_family);
+                if (helper_ctx_.box_valid) {
+                    box_left = std::clamp(helper_ctx_.box_x * sx, 0.0f, static_cast<float>(fb_w - 4u));
+                    box_right_hint = std::clamp((helper_ctx_.box_x + helper_ctx_.box_w) * sx - 4.0f,
+                                                box_left + 20.0f,
+                                                static_cast<float>(fb_w - 4u));
+                }
+                if (helper_ctx_.caret_valid && helper_ctx_.caret_h > 4.0f) {
+                    anchor_x = std::clamp(helper_ctx_.caret_x * sx, 2.0f, static_cast<float>(fb_w - 8u));
+                    line_top = std::clamp(helper_ctx_.caret_y * sy, 0.0f, static_cast<float>(fb_h - 8u));
+                    line_h = std::clamp(helper_ctx_.caret_h * sy, 12.0f, 64.0f);
+                    found_location = true;
+                }
+                if (helper_ctx_.font_size > 5.0f) {
+                    font_px = std::clamp(helper_ctx_.font_size * sy, 10.0f, 52.0f);
+                }
             }
         }
 
-        // Fallback 1: visual blinking caret detected in framebuffer diff
+        // Fallback 1: visual blinking caret OR First-Keystroke glyph lock
         if (!found_location && has_visual_caret_ && now_ms <= visual_caret_ms_ + kVisualCaretTtlMs) {
             anchor_x = visual_caret_.x;
             line_top = visual_caret_.y;
@@ -785,7 +910,8 @@ private:
         }
 
         // Fallback 2: recent I-beam click anchor (or click inside helper editable box)
-        if (!found_location && has_click_anchor_ && now_ms <= click_anchor_ms_ + kClickAnchorTtlMs) {
+        if (!found_location && has_click_anchor_ && has_ibeam_click_ &&
+            now_ms <= click_anchor_ms_ + kClickAnchorTtlMs) {
             const float default_h = (fb_h >= 1600u) ? 28.0f : 18.0f;
             anchor_x = click_anchor_x_;
             line_h = default_h;
@@ -798,7 +924,7 @@ private:
         }
 
         if (font_px <= 1.0f) {
-            font_px = std::clamp(line_h * 0.78f, 11.0f, 44.0f);
+            font_px = std::clamp(line_h * 0.76f, 11.0f, 44.0f);
         }
 
         SampledInputStyle style = SampleInputStyleFromFramebuffer(
@@ -821,6 +947,8 @@ private:
             ++tail_capture_id_;
         }
 
+        last_rendered_advance_fb_ = 0.0f;
+        max_rendered_advance_fb_ = 0.0f;
         typing_.Clear();
         active_ = true;
         fading_out_ = false;
@@ -848,6 +976,7 @@ private:
     bool cursor_is_ibeam_ = false;
 
     bool has_click_anchor_ = false;
+    bool has_ibeam_click_ = false;
     float click_anchor_x_ = 0.0f;
     float click_anchor_y_ = 0.0f;
     uint64_t click_anchor_ms_ = 0;
@@ -855,6 +984,9 @@ private:
     bool has_visual_caret_ = false;
     DetectedCaretRect visual_caret_{};
     uint64_t visual_caret_ms_ = 0;
+
+    bool has_probe_key_ = false;
+    uint64_t probe_key_ms_ = 0;
 
     // Active overlay style & layout (framebuffer coordinates)
     float caret_origin_x_ = 0.0f;
@@ -866,6 +998,8 @@ private:
     bool prefer_monospace_ = false;
     RgbColor bg_color_{255, 255, 255};
     RgbColor fg_color_{20, 20, 20};
+    float last_rendered_advance_fb_ = 0.0f;
+    float max_rendered_advance_fb_ = 0.0f;
 
     bool has_right_tail_ = false;
     uint64_t tail_capture_id_ = 0;

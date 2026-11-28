@@ -1615,9 +1615,13 @@ void ViewerApp::RenderNow() {
     ui.dragging_cursor_slider = dragging_slider_;
     ui.magic_typing_enabled = options_.prefs.magic_typing;
     ui.magic_helper_connected = magic_overlay_.helper_connected();
+    ui.magic_helper_ax_trusted = magic_overlay_.helper_ax_trusted();
     ui.magic_overlay = magic_overlay_.BuildRenderState(now_ms);
 
     renderer_.RenderFrame(ui, &hit_regions_);
+    if (ui.magic_overlay.active) {
+        magic_overlay_.ReportRenderedAdvance(renderer_.last_magic_advance_fb());
+    }
     needs_render_ = false;
     last_present_ms_ = NowMs();
 }

@@ -497,8 +497,17 @@ void D3DRenderer::SyncFramebuffer(RfbSession* session,
         scroll_interp_.OnFrameUpdated(
             now_ms, prev_fb_bgra_.data(), fb.pixels_bgra, fb.width, fb.height, fb.stride_bytes, dirty_bounds);
         if (magic_overlay) {
-            magic_overlay->ObserveFrameDiff(
-                prev_fb_bgra_.data(), fb.pixels_bgra, fb.width, fb.height, fb.stride_bytes, now_ms, fb.generation);
+            magic_overlay->ObserveFrameDiff(prev_fb_bgra_.data(),
+                                            fb.pixels_bgra,
+                                            fb.width,
+                                            fb.height,
+                                            fb.stride_bytes,
+                                            now_ms,
+                                            fb.generation,
+                                            dirty_bounds.x,
+                                            dirty_bounds.y,
+                                            dirty_bounds.w,
+                                            dirty_bounds.h);
         }
     }
 
@@ -580,10 +589,11 @@ bool D3DRenderer::RenderFrame(const RenderUiState& state, UiHitRegions* out_regi
          std::fabs(sv.offset_y) >= ScrollMotionInterpolator::kSettleThresholdPx);
 
 #if MAC_MIRROR_HAS_FRAME_INTERPOLATOR
-    // Rigid 2D scroll translation ALWAYS takes priority over optical-flow / CNN warping
-    // so dense scrolling typography stays 100% razor-sharp with zero per-block wobble.
+    // Rigid 2D scroll translation and active Magic Text Overlay take priority over
+    // optical-flow / CNN warping so crisp typography never wobbles or smears.
+    const bool bypass_frame_gen = rigid_scroll_active || (!state.show_modal && state.magic_overlay.active);
     ID2D1Bitmap* interp_bmp =
-        (!state.show_modal && !rigid_scroll_active && state.frame_gen_mode != FrameGenMode::Off)
+        (!state.show_modal && !bypass_frame_gen && state.frame_gen_mode != FrameGenMode::Off)
             ? frame_interp_.SynthesizeBeforeD2D(d2d_rt_, state.frame_gen_mode, state.now_ms)
             : nullptr;
 #else
@@ -1264,12 +1274,17 @@ void D3DRenderer::DrawFloatingHud(const RenderUiState& state, UiHitRegions* regi
     const bool magic_hover = magic_btn.contains(state.mouse_x, state.mouse_y);
     D2D1_ROUNDED_RECT magic_rr = D2D1::RoundedRect(ToD2DRect(magic_btn), 14.0f * s, 14.0f * s);
     if (state.magic_typing_enabled) {
-        const D2D1_COLOR_F accent = state.magic_helper_connected ? RgbaHex(0x34D399, 1.0f) : RgbaHex(0x60A5FA, 1.0f);
+        const D2D1_COLOR_F accent =
+            state.magic_helper_ax_trusted
+                ? RgbaHex(0x34D399, 1.0f)
+                : (state.magic_helper_connected ? RgbaHex(0x38BDF8, 1.0f) : RgbaHex(0x60A5FA, 1.0f));
+        const wchar_t* label =
+            state.magic_helper_ax_trusted ? L"Magic+" : (state.magic_helper_connected ? L"Magic~" : L"Magic");
         brush_->SetColor(magic_hover ? RgbaHex(0x1D3633, 1.0f) : RgbaHex(0x162A28, 1.0f));
         d2d_rt_->FillRoundedRectangle(magic_rr, brush_);
         brush_->SetColor(D2D1::ColorF(accent.r, accent.g, accent.b, 0.75f));
         d2d_rt_->DrawRoundedRectangle(magic_rr, brush_, 1.0f * s);
-        DrawTextLine(state.magic_helper_connected ? L"Magic+" : L"Magic",
+        DrawTextLine(label,
                      fmt_hud_bold_,
                      magic_btn,
                      accent,
@@ -1474,8 +1489,15 @@ void D3DRenderer::DrawMagicTextOverlay(const RenderUiState& state, const RectF& 
         draw_origin_x = max_caret_x - text_advance;
     }
 
+    last_magic_advance_fb_ = (sx > 0.001f) ? (text_advance / sx) : 0.0f;
+
     const float mask_left = std::max(clip_left, std::min(origin_x - 2.0f, draw_origin_x - 2.0f));
-    const float mask_right = clip_right;
+    const float max_adv_vp = std::max(text_advance, mo.max_advance_fb * sx);
+    const bool has_tail = (magic_tail_bitmap_ != nullptr && mo.tail_bgra != nullptr &&
+                           magic_tail_bmp_id_ == mo.tail_capture_id);
+    const float mask_right = has_tail
+                                 ? clip_right
+                                 : std::min(clip_right, std::max(origin_x, draw_origin_x) + max_adv_vp + 36.0f);
     const D2D1_RECT_F clip_rect = D2D1::RectF(clip_left, line_top - 2.0f, clip_right, line_bot + 2.0f);
     const D2D1_RECT_F mask_rect = D2D1::RectF(mask_left, line_top - 1.0f, mask_right, line_bot + 1.0f);
 

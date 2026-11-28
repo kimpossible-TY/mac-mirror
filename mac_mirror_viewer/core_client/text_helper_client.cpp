@@ -126,6 +126,7 @@ bool ParseRemoteTextContextJson(const std::string& json_line, RemoteTextContext*
     RemoteTextContext parsed{};
     parsed.connected = true;
 
+    (void)ExtractBool(json_line, "ax_trusted", &parsed.ax_trusted);
     (void)ExtractBool(json_line, "editable", &parsed.editable);
     (void)ExtractBool(json_line, "secure", &parsed.secure);
     (void)ExtractBool(json_line, "multiline", &parsed.multiline);

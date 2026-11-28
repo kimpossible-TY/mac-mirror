@@ -14,6 +14,7 @@ namespace mac_mirror {
 // Non-sensitive Accessibility & Input Source metadata received from mac-mirror-helper.
 struct RemoteTextContext {
     bool connected = false;
+    bool ax_trusted = true;  // Default true for legacy v1 payloads without ax_trusted field
     bool editable = false;
     bool secure = false;
     bool multiline = false;
