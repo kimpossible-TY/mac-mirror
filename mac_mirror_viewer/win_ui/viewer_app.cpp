@@ -290,6 +290,29 @@ void ViewerApp::SetCursorScaleFromSliderX(float client_x) {
     needs_render_ = true;
 }
 
+void ViewerApp::AdjustScrollSpeed(float delta) {
+    const float next = std::round(ClampScrollSpeed(options_.prefs.scroll_speed + delta) * 10.0f) / 10.0f;
+    options_.prefs.scroll_speed = next;
+    PersistUiPrefs();
+
+    if (!show_modal_) {
+        hud_wanted_ = true;
+        hud_last_active_ms_ = NowMs();
+        hud_peek_duration_ms_ = 1500;
+    }
+    needs_render_ = true;
+}
+
+void ViewerApp::SetScrollSpeedFromSliderX(float client_x) {
+    const RectF& tr = hit_regions_.hud_scroll_slider_track;
+    if (tr.width() <= 1.0f) return;
+    const float t = std::clamp((client_x - tr.left) / tr.width(), 0.0f, 1.0f);
+    const float raw = 0.5f + t * 4.5f;
+    options_.prefs.scroll_speed = std::round(ClampScrollSpeed(raw) * 10.0f) / 10.0f;
+    hud_last_active_ms_ = NowMs();
+    needs_render_ = true;
+}
+
 void ViewerApp::CycleQualityMode() {
     QualityMode next = QualityMode::Adaptive;
     switch (options_.prefs.quality_mode) {
@@ -995,12 +1018,13 @@ void ViewerApp::HandleRemoteMouseWheel(float x, float y, int delta, bool horizon
 
     ScrollWheelAccumulator* accum = horizontal ? &wheel_accum_h_ : &wheel_accum_v_;
     const uint64_t now_ms = NowMs();
+    const float scroll_speed = ClampScrollSpeed(options_.prefs.scroll_speed);
 
     // Fast path: when mac-mirror-helper is connected with Accessibility permission,
     // inject native pixel-level macOS CGEvent scroll directly over port 5901 (0ms throttle,
     // smooth trackpad-like velocity & precision touchpad support).
     if (helper_client_.IsConnected() && magic_overlay_.helper_ax_trusted()) {
-        const int px = accum->AccumulatePixels(delta, now_ms);
+        const int px = accum->AccumulatePixels(delta, now_ms, scroll_speed);
         if (px == 0) return;
         // Win32 WM_MOUSEWHEEL: +delta = scroll up -> macOS CGEvent wheel1 > 0 = scroll up.
         // Win32 WM_MOUSEHWHEEL: +delta = scroll right -> macOS CGEvent wheel2 < 0 = scroll right.
@@ -1017,8 +1041,8 @@ void ViewerApp::HandleRemoteMouseWheel(float x, float y, int delta, bool horizon
     }
 
     // Fallback path (no helper / no AX trust): RFB button 4/5/6/7 wheel clicks with
-    // higher per-notch scaling (6 steps/detent), 6ms pacing, and multi-click batching.
-    const int steps = accum->Accumulate(delta, now_ms);
+    // user scroll_speed scaling, 6ms pacing, and multi-click batching.
+    const int steps = accum->Accumulate(delta, now_ms, scroll_speed);
     if (steps == 0) return;
 
     uint16_t rx = 0, ry = 0;
@@ -1120,6 +1144,7 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
         case WM_KILLFOCUS: {
             remote_button_mask_ = 0;
             dragging_slider_ = false;
+            dragging_scroll_slider_ = false;
             wheel_accum_v_.Reset();
             wheel_accum_h_.Reset();
             magic_overlay_.OnBarrier(NowMs());
@@ -1224,6 +1249,10 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
                 SetCursorScaleFromSliderX(mx);
                 return 0;
             }
+            if (dragging_scroll_slider_) {
+                SetScrollSpeedFromSliderX(mx);
+                return 0;
+            }
 
             if (!show_modal_) {
                 // Top 6px trigger reveals the Floating Pill HUD smoothly.
@@ -1288,6 +1317,10 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
                     dragging_slider_ = true;
                     SetCapture(hwnd_);
                     SetCursorScaleFromSliderX(mx);
+                } else if (hit_regions_.hud_scroll_slider_hit_box.contains(mx, my)) {
+                    dragging_scroll_slider_ = true;
+                    SetCapture(hwnd_);
+                    SetScrollSpeedFromSliderX(mx);
                 } else if (hit_regions_.hud_quality_button.contains(mx, my)) {
                     CycleQualityMode();
                 } else if (hit_regions_.hud_framegen_button.contains(mx, my)) {
@@ -1313,8 +1346,9 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
         case WM_LBUTTONUP: {
             const float mx = static_cast<float>(GET_X_LPARAM(lparam));
             const float my = static_cast<float>(GET_Y_LPARAM(lparam));
-            if (dragging_slider_) {
+            if (dragging_slider_ || dragging_scroll_slider_) {
                 dragging_slider_ = false;
+                dragging_scroll_slider_ = false;
                 ReleaseCapture();
                 PersistUiPrefs();
                 needs_render_ = true;
@@ -1435,6 +1469,16 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
                 if (wparam == VK_OEM_MINUS || wparam == VK_SUBTRACT || wparam == '-') {
                     if (session_) key_mapper_.ReleaseAll(session_.get());
                     AdjustCursorScale(-0.2f);
+                    return 0;
+                }
+                if (wparam == VK_OEM_6 || wparam == ']') {
+                    if (session_) key_mapper_.ReleaseAll(session_.get());
+                    AdjustScrollSpeed(+0.2f);
+                    return 0;
+                }
+                if (wparam == VK_OEM_4 || wparam == '[') {
+                    if (session_) key_mapper_.ReleaseAll(session_.get());
+                    AdjustScrollSpeed(-0.2f);
                     return 0;
                 }
             }
@@ -1641,7 +1685,7 @@ void ViewerApp::UpdateAnimationsAndTimers(uint64_t now_ms) {
     }
 
     // Auto-hide Floating Pill HUD (~1.2s after pointer leaves HUD)
-    if (!show_modal_ && hud_wanted_ && !dragging_slider_) {
+    if (!show_modal_ && hud_wanted_ && !dragging_slider_ && !dragging_scroll_slider_) {
         const bool hovering_hud = (mouse_y_ <= 8.0f * dpi_scale_) ||
                                   hit_regions_.hud_pill.contains(mouse_x_, mouse_y_);
         if (hovering_hud) {
@@ -1701,6 +1745,7 @@ void ViewerApp::RenderNow() {
     ui.fullscreen = options_.prefs.fullscreen;
     ui.swap_ctrl_cmd = options_.prefs.swap_ctrl_cmd;
     ui.cursor_scale = options_.prefs.cursor_scale;
+    ui.scroll_speed = options_.prefs.scroll_speed;
     ui.frame_gen_mode = options_.prefs.frame_gen_mode;
     ui.now_ms = now_ms;
     ui.mouse_x = mouse_x_;
@@ -1729,6 +1774,7 @@ void ViewerApp::RenderNow() {
     ui.is_error_banner = banner_is_error_;
     ui.hud_reveal = hud_reveal_;
     ui.dragging_cursor_slider = dragging_slider_;
+    ui.dragging_scroll_slider = dragging_scroll_slider_;
     ui.magic_typing_enabled = options_.prefs.magic_typing;
     ui.magic_helper_connected = magic_overlay_.helper_connected();
     ui.magic_helper_ax_trusted = magic_overlay_.helper_ax_trusted();
@@ -1753,8 +1799,9 @@ int ViewerApp::Run(HINSTANCE hinstance) {
     }
 
     // Persist initial non-sensitive UI preferences if explicitly passed via CLI.
-    if (options_.cursor_scale_set || options_.quality_set || options_.frame_gen_set ||
-        options_.fullscreen_set || options_.swap_ctrl_cmd_set || options_.magic_typing_set) {
+    if (options_.cursor_scale_set || options_.scroll_speed_set || options_.quality_set ||
+        options_.frame_gen_set || options_.fullscreen_set || options_.swap_ctrl_cmd_set ||
+        options_.magic_typing_set) {
         PersistUiPrefs();
     }
 

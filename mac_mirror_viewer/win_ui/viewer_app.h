@@ -50,6 +50,8 @@ private:
     void ToggleFullscreen();
     void AdjustCursorScale(float delta);
     void SetCursorScaleFromSliderX(float client_x);
+    void AdjustScrollSpeed(float delta);
+    void SetScrollSpeedFromSliderX(float client_x);
     void CycleQualityMode();
     void CycleFrameGenMode();
     void SyncRemoteDisplays(const RemoteTextContext& helper_snap, uint32_t fb_w, uint32_t fb_h);
@@ -154,6 +156,7 @@ private:
     uint64_t hud_last_active_ms_ = 0;
     uint64_t hud_peek_duration_ms_ = 1200;
     bool dragging_slider_ = false;
+    bool dragging_scroll_slider_ = false;
 
     // Pointer & wheel tracking
     float mouse_x_ = 0.0f;

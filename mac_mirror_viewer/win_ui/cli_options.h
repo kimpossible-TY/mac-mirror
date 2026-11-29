@@ -15,10 +15,17 @@ inline float ClampCursorScale(float scale) noexcept {
     return scale;
 }
 
+inline float ClampScrollSpeed(float speed) noexcept {
+    if (speed < 0.5f) return 0.5f;
+    if (speed > 5.0f) return 5.0f;
+    return speed;
+}
+
 // Non-sensitive UI preferences persisted to %LOCALAPPDATA%\Programs\mac-mirror\ui-prefs.json.
 // Shared-PC security guarantee: NEVER add username, password, or secret fields here.
 struct UiPrefs {
     float cursor_scale = 1.8f;
+    float scroll_speed = 2.0f;
     QualityMode quality_mode = QualityMode::Turbo;
     FrameGenMode frame_gen_mode = FrameGenMode::Neural;
     bool fullscreen = true;
@@ -35,6 +42,7 @@ struct AppOptions {
     UiPrefs prefs;
 
     bool cursor_scale_set = false;
+    bool scroll_speed_set = false;
     bool quality_set = false;
     bool frame_gen_set = false;
     bool fullscreen_set = false;

@@ -46,7 +46,7 @@ irm https://raw.githubusercontent.com/kimpossible-TY/mac-mirror/main/install.ps1
 
 What the installer does:
 1. Extracts userspace Tailscale (`tailscale.exe`, `tailscaled.exe`) to `%LOCALAPPDATA%\Programs\tailscale`.
-2. Downloads and SHA-256 verifies `mac-mirror-viewer.exe` from GitHub Release `v1.1.1` into `%LOCALAPPDATA%\Programs\mac-mirror` (falling back to TigerVNC 1.16.2 if unavailable).
+2. Downloads and SHA-256 verifies `mac-mirror-viewer.exe` from GitHub Release `v1.1.2` into `%LOCALAPPDATA%\Programs\mac-mirror` (falling back to TigerVNC 1.16.2 if unavailable).
 3. Installs `mac_vnc_tunnel.py` and registers `mac-mirror` and `mac-mirror-stop` in your PowerShell profile and `PATH`.
 4. Starts userspace `tailscaled`, signs in to Tailscale if needed, auto-detects your online macOS peer, and launches `mac-mirror-viewer.exe`.
 
@@ -105,6 +105,7 @@ Download `install.ps1` locally to pass parameters:
 | `--quality <adaptive\|sharp\|turbo>` | Override RFB quality preset (default: `turbo`). |
 | `--frame-gen <off\|flow\|neural>` | Override GPU frame generation mode (default: `neural`). |
 | `--cursor-scale <1.0..4.0>` | Local vector macOS cursor size (default: `1.8`). |
+| `--scroll-speed <0.5..5.0>` | User-configurable scroll speed multiplier (default: `2.0`). |
 | `--windowed` | Start in windowed mode instead of borderless fullscreen. |
 | `--force-tigervnc` | Use local TCP forwarder (`127.0.0.1:15900`) + TigerVNC fallback. |
 | `--status` | Show Tailscale, resolved Mac peer, tunnel, and viewer status. |
@@ -132,6 +133,7 @@ If launched without `--host`, the viewer opens its Login Modal with the target h
 | `Ctrl + Alt + K` | Toggle `Ctrl ↔ Cmd` key swap |
 | `Ctrl + Alt + F` | Toggle borderless fullscreen / windowed mode |
 | `Ctrl + Alt + =` / `Ctrl + Alt + -` | Increase / decrease local vector cursor scale |
+| `Ctrl + Alt + ]` / `Ctrl + Alt + [` | Increase / decrease scroll speed (`0.5x–5.0x`) |
 
 ---
 

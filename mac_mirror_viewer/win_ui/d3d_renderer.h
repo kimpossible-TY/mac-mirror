@@ -63,6 +63,7 @@ struct RenderUiState {
     bool fullscreen = true;
     bool swap_ctrl_cmd = true;
     float cursor_scale = 1.8f;
+    float scroll_speed = 2.0f;
     FrameGenMode frame_gen_mode = FrameGenMode::Off;
     uint64_t now_ms = 0;
 
@@ -91,6 +92,7 @@ struct RenderUiState {
     // Auto-hide Floating Pill HUD (0.0 = hidden, 1.0 = fully visible)
     float hud_reveal = 0.0f;
     bool dragging_cursor_slider = false;
+    bool dragging_scroll_slider = false;
 
     // Seamless In-Place Magic Text Overlay
     bool magic_typing_enabled = true;
@@ -118,6 +120,8 @@ struct UiHitRegions {
     RectF hud_pill;
     RectF hud_slider_track;
     RectF hud_slider_hit_box;
+    RectF hud_scroll_slider_track;
+    RectF hud_scroll_slider_hit_box;
     RectF hud_quality_button;
     RectF hud_framegen_button;
     RectF hud_magic_button;

@@ -1202,9 +1202,9 @@ void D3DRenderer::DrawFloatingHud(const RenderUiState& state, UiHitRegions* regi
     const float cw = static_cast<float>(width_);
     const float base_s = std::clamp(state.dpi_scale, 0.75f, 4.0f);
     // Fit comfortably even if user shrinks windowed mode to 640px.
-    const float s = std::min(base_s, std::max(0.50f, (cw - 24.0f) / 730.0f));
+    const float s = std::min(base_s, std::max(0.46f, (cw - 24.0f) / 914.0f));
 
-    const float pill_w = 722.0f * s;
+    const float pill_w = 906.0f * s;
     const float pill_h = 42.0f * s;
     const float target_top = 12.0f * s;
     const float hidden_top = -pill_h - 8.0f * s;
@@ -1313,6 +1313,50 @@ void D3DRenderer::DrawFloatingHud(const RenderUiState& state, UiHitRegions* regi
                  RectF{x, pill.top, x + 38.0f * s, pill.bottom},
                  RgbaHex(0x88B8FF, 1.0f));
     x += 42.0f * s;
+    draw_divider(x);
+    x += 10.0f * s;
+
+    // 2b. [스크롤 ━━●━━ 2.0x]
+    DrawTextLine(L"스크롤",
+                 fmt_hud_,
+                 RectF{x, pill.top, x + 42.0f * s, pill.bottom},
+                 RgbaHex(0xAEB8CE, 1.0f));
+    x += 44.0f * s;
+
+    const float strack_w = 82.0f * s;
+    RectF strack{x, cy - track_h * 0.5f, x + strack_w, cy + track_h * 0.5f};
+    regions->hud_scroll_slider_track = strack;
+    regions->hud_scroll_slider_hit_box =
+        RectF{x - 6.0f * s, pill.top + 4.0f * s, x + strack_w + 6.0f * s, pill.bottom - 4.0f * s};
+
+    D2D1_ROUNDED_RECT strack_bg = D2D1::RoundedRect(ToD2DRect(strack), 2.0f * s, 2.0f * s);
+    brush_->SetColor(RgbaHex(0x2B3347, 1.0f));
+    d2d_rt_->FillRoundedRectangle(strack_bg, brush_);
+
+    const float snorm = (ClampScrollSpeed(state.scroll_speed) - 0.5f) / 4.5f;
+    const float sthumb_x = strack.left + snorm * strack_w;
+    RectF sactive_track{strack.left, strack.top, sthumb_x, strack.bottom};
+    if (!sactive_track.empty()) {
+        brush_->SetColor(RgbaHex(0x34D399, 1.0f));
+        d2d_rt_->FillRoundedRectangle(D2D1::RoundedRect(ToD2DRect(sactive_track), 2.0f * s, 2.0f * s), brush_);
+    }
+
+    const bool sslider_hover =
+        state.dragging_scroll_slider || regions->hud_scroll_slider_hit_box.contains(state.mouse_x, state.mouse_y);
+    const float sthumb_r = (sslider_hover ? 6.8f : 5.6f) * s;
+    brush_->SetColor(RgbaHex(0x34D399, 0.30f));
+    d2d_rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sthumb_x, cy), sthumb_r + 2.5f * s, sthumb_r + 2.5f * s), brush_);
+    brush_->SetColor(RgbaHex(0xFFFFFF, 1.0f));
+    d2d_rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sthumb_x, cy), sthumb_r, sthumb_r), brush_);
+
+    x += strack_w + 8.0f * s;
+    char scroll_txt[32] = {};
+    std::snprintf(scroll_txt, sizeof(scroll_txt), "%.1fx", static_cast<double>(ClampScrollSpeed(state.scroll_speed)));
+    DrawTextLine(Utf8ToWideLocal(scroll_txt),
+                 fmt_hud_bold_,
+                 RectF{x, pill.top, x + 38.0f * s, pill.bottom},
+                 RgbaHex(0x6EE7B7, 1.0f));
+    x += 40.0f * s;
     draw_divider(x);
     x += 10.0f * s;
 

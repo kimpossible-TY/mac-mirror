@@ -700,6 +700,30 @@ void TestAdaptiveQualityTransitions() {
     acc.Reset();
     CHECK_EQ(acc.AccumulatePixels(12, 3000), 8);
 
+    // User-configurable scroll_speed multiplier (0.5x .. 5.0x) scales both pixel & RFB paths
+    acc.Reset();
+    CHECK_EQ(acc.AccumulatePixels(-120, 4000, 2.0f), -168);
+    acc.Reset();
+    CHECK_EQ(acc.AccumulatePixels(-120, 4000, 0.5f), -42);
+    acc.Reset();
+    CHECK_EQ(acc.Accumulate(120, 4000, 2.0f), 12);
+    acc.Reset();
+    CHECK_EQ(acc.Accumulate(120, 4000, 0.5f), 3);
+
+    // UiPrefs & CLI --scroll-speed persistence / clamping
+    {
+        AppOptions opts{};
+        CHECK_TRUE(ParseCommandLineArgs({"--scroll-speed", "3.4"}, &opts));
+        CHECK_TRUE(opts.scroll_speed_set);
+        CHECK_TRUE(std::fabs(opts.prefs.scroll_speed - 3.4f) < 0.01f);
+        const std::string json = SerializeUiPrefsJson(opts.prefs);
+        UiPrefs reloaded{};
+        CHECK_TRUE(ParseUiPrefsJson(json, &reloaded));
+        CHECK_TRUE(std::fabs(reloaded.scroll_speed - 3.4f) < 0.01f);
+        CHECK_TRUE(std::fabs(ClampScrollSpeed(0.1f) - 0.5f) < 0.001f);
+        CHECK_TRUE(std::fabs(ClampScrollSpeed(9.9f) - 5.0f) < 0.001f);
+    }
+
     // Explicit Sharp / Turbo overrides
     ctrl.SetQualityMode(QualityMode::Turbo, tw + std::chrono::milliseconds(300));
     CHECK_EQ(ctrl.PeekDecision(tw + std::chrono::milliseconds(1000), 32).target_bpp, 16);
@@ -1416,6 +1440,125 @@ void TestScrollMotionInterpolator() {
             chrome_prev.data(), chrome_curr.data(), kW, kH, kStride, full_region, 0, 48);
         CHECK_TRUE(refined.y >= 34u && refined.y <= 44u);
         CHECK_TRUE(refined.x >= 42u && refined.x <= 52u);
+    }
+
+    // 7. Wide left sidebar (>40% width), menubar clock change, title bar, bottom input box, and scrollbar isolation
+    {
+        constexpr uint32_t kSW = 640;
+        constexpr uint32_t kSH = 480;
+        constexpr uint32_t kSStride = kSW * 4u;
+        auto make_layout_fb = [&](int shift, bool alt_clock, bool alt_thumb) {
+            std::vector<uint8_t> fb(static_cast<size_t>(kSH) * kSStride, 248u);
+            // Center scrolling document pane: x in [260..596), y in [64..400)
+            for (uint32_t y = 64u; y < 400u; ++y) {
+                const uint32_t line_idx = static_cast<uint32_t>((static_cast<int>(y) + shift + 10000) / 16);
+                const uint32_t in_line = static_cast<uint32_t>((static_cast<int>(y) + shift + 10000) % 16);
+                const uint32_t h = line_idx * 2654435761u;
+                for (uint32_t x = 260u; x < 596u; ++x) {
+                    uint8_t v = 248u;
+                    if (in_line >= 3u && in_line <= 12u && ((h >> ((x / 6u) % 24u)) & 1u)) {
+                        v = static_cast<uint8_t>(25u + ((h >> 22) & 0x3Fu));
+                    }
+                    const size_t off = static_cast<size_t>(y) * kSStride + static_cast<size_t>(x) * 4u;
+                    fb[off + 0] = v;
+                    fb[off + 1] = v;
+                    fb[off + 2] = v;
+                    fb[off + 3] = 255u;
+                }
+            }
+            // Stationary textured left sidebar + split window: x in [0..260) (> 40% width)
+            for (uint32_t y = 24u; y < kSH; ++y) {
+                for (uint32_t x = 0u; x < 260u; ++x) {
+                    const uint8_t v = ((x + y * 3u) % 11u < 4u) ? 45u : 225u;
+                    const size_t off = static_cast<size_t>(y) * kSStride + static_cast<size_t>(x) * 4u;
+                    fb[off + 0] = v;
+                    fb[off + 1] = v;
+                    fb[off + 2] = static_cast<uint8_t>(v + 10u);
+                    fb[off + 3] = 255u;
+                }
+            }
+            // Stationary textured top macOS menubar y in [0..24) + title bar y in [24..64)
+            for (uint32_t y = 0u; y < 64u; ++y) {
+                for (uint32_t x = 0u; x < kSW; ++x) {
+                    const uint8_t v = ((x * 5u + y * 7u) % 13u < 5u) ? 55u : 235u;
+                    const size_t off = static_cast<size_t>(y) * kSStride + static_cast<size_t>(x) * 4u;
+                    fb[off + 0] = v;
+                    fb[off + 1] = v;
+                    fb[off + 2] = v;
+                    fb[off + 3] = 255u;
+                }
+            }
+            // Menubar clock patch changing in-place at x in [580..625), y in [6..18)
+            for (uint32_t y = 6u; y < 18u; ++y) {
+                for (uint32_t x = 580u; x < 625u; ++x) {
+                    const uint8_t v = alt_clock ? 20u : 245u;
+                    const size_t off = static_cast<size_t>(y) * kSStride + static_cast<size_t>(x) * 4u;
+                    fb[off + 0] = v;
+                    fb[off + 1] = v;
+                    fb[off + 2] = v;
+                    fb[off + 3] = 255u;
+                }
+            }
+            // Stationary textured bottom input box y in [400..480)
+            for (uint32_t y = 400u; y < kSH; ++y) {
+                for (uint32_t x = 260u; x < kSW; ++x) {
+                    const uint8_t v = ((x * 3u + y * 5u) % 9u < 3u) ? 60u : 230u;
+                    const size_t off = static_cast<size_t>(y) * kSStride + static_cast<size_t>(x) * 4u;
+                    fb[off + 0] = v;
+                    fb[off + 1] = v;
+                    fb[off + 2] = v;
+                    fb[off + 3] = 255u;
+                }
+            }
+            // Right scrollbar thumb moving opposite direction in x in [600..612)
+            for (uint32_t y = 64u; y < 400u; ++y) {
+                const bool in_thumb = alt_thumb ? (y >= 180u && y < 250u) : (y >= 150u && y < 220u);
+                const uint8_t v = in_thumb ? 90u : 238u;
+                for (uint32_t x = 600u; x < 612u; ++x) {
+                    const size_t off = static_cast<size_t>(y) * kSStride + static_cast<size_t>(x) * 4u;
+                    fb[off + 0] = v;
+                    fb[off + 1] = v;
+                    fb[off + 2] = v;
+                    fb[off + 3] = 255u;
+                }
+            }
+            return fb;
+        };
+
+        auto lprev = make_layout_fb(0, false, false);
+        auto lcurr = make_layout_fb(48, true, true);
+        const ScrollRegion full640{0u, 0u, kSW, kSH};
+        const ScrollRegion refined = ScrollMotionInterpolator::RefineScrollRegion(
+            lprev.data(), lcurr.data(), kSW, kSH, kSStride, full640, 0, 48);
+        CHECK_TRUE(refined.w >= ScrollMotionInterpolator::kMinRegionWidth);
+        CHECK_TRUE(refined.h >= ScrollMotionInterpolator::kMinRegionHeight);
+        CHECK_TRUE(refined.x >= 256u && refined.x <= 268u);
+        CHECK_TRUE(refined.x + refined.w <= 600u);
+        CHECK_TRUE(refined.y >= 60u && refined.y <= 70u);
+        CHECK_TRUE(refined.y + refined.h <= 404u);
+    }
+
+    // 8. High-FPS auto-bypass hysteresis (~50 FPS bypasses synthetic glide; ~16 FPS re-enables)
+    {
+        ScrollMotionInterpolator fps_interp;
+        fps_interp.NotifyVerticalWheel(1000u, -1);
+        uint64_t t = 1000u;
+        for (int i = 0; i < 8; ++i) {
+            t += 20u;
+            fps_interp.OnFrameUpdated(t, prev_fb.data(), curr_fb.data(), kW, kH, kStride, full_region);
+        }
+        CHECK_TRUE(fps_interp.high_fps_bypass());
+        CHECK_TRUE(!fps_interp.OnFrameUpdated(t + 20u, prev_fb.data(), curr_fb.data(), kW, kH, kStride, full_region));
+        CHECK_TRUE(!fps_interp.IsAnimating());
+
+        t += 20u;
+        for (int i = 0; i < 6; ++i) {
+            t += 60u;
+            fps_interp.NotifyVerticalWheel(t - 10u, -1);
+            fps_interp.OnFrameUpdated(t, prev_fb.data(), curr_fb.data(), kW, kH, kStride, full_region);
+        }
+        CHECK_TRUE(!fps_interp.high_fps_bypass());
+        CHECK_TRUE(fps_interp.IsAnimating());
     }
 }
 

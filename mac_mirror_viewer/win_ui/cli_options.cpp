@@ -111,6 +111,7 @@ std::wstring GetUiPrefsFilePath(std::wstring* out_programs_dir, std::wstring* ou
 
 std::string SerializeUiPrefsJson(const UiPrefs& prefs) {
     const float clamped = std::round(ClampCursorScale(prefs.cursor_scale) * 10.0f) / 10.0f;
+    const float clamped_scroll = std::round(ClampScrollSpeed(prefs.scroll_speed) * 10.0f) / 10.0f;
     const char* mode_str = "adaptive";
     switch (prefs.quality_mode) {
         case QualityMode::Adaptive: mode_str = "adaptive"; break;
@@ -119,10 +120,13 @@ std::string SerializeUiPrefsJson(const UiPrefs& prefs) {
     }
     char scale_buf[32] = {};
     std::snprintf(scale_buf, sizeof(scale_buf), "%.1f", static_cast<double>(clamped));
+    char scroll_buf[32] = {};
+    std::snprintf(scroll_buf, sizeof(scroll_buf), "%.1f", static_cast<double>(clamped_scroll));
 
     std::ostringstream oss;
     oss << "{\n"
         << "  \"cursor_scale\": " << scale_buf << ",\n"
+        << "  \"scroll_speed\": " << scroll_buf << ",\n"
         << "  \"quality_mode\": \"" << mode_str << "\",\n"
         << "  \"frame_gen\": \"" << FrameGenModeToString(prefs.frame_gen_mode) << "\",\n"
         << "  \"fullscreen\": " << (prefs.fullscreen ? "true" : "false") << ",\n"
@@ -142,6 +146,15 @@ bool ParseUiPrefsJson(const std::string& json_text, UiPrefs* out_prefs) {
         float v = std::strtof(json_text.c_str() + scale_pos, &end_ptr);
         if (end_ptr != json_text.c_str() + scale_pos && std::isfinite(v)) {
             parsed.cursor_scale = ClampCursorScale(v);
+        }
+    }
+
+    size_t scroll_pos = FindJsonKeyColon(json_text, "scroll_speed");
+    if (scroll_pos != std::string::npos) {
+        char* end_ptr = nullptr;
+        float v = std::strtof(json_text.c_str() + scroll_pos, &end_ptr);
+        if (end_ptr != json_text.c_str() + scroll_pos && std::isfinite(v)) {
+            parsed.scroll_speed = ClampScrollSpeed(v);
         }
     }
 
@@ -418,6 +431,17 @@ bool ParseCommandLineArgs(const std::vector<std::string>& args, AppOptions* opti
             }
             options->prefs.cursor_scale = ClampCursorScale(s);
             options->cursor_scale_set = true;
+        } else if (flag == "--scroll-speed") {
+            std::string val;
+            if (!consume_value(&val)) return false;
+            char* end_ptr = nullptr;
+            float s = std::strtof(val.c_str(), &end_ptr);
+            if (end_ptr == val.c_str() || !std::isfinite(s)) {
+                options->error_message = "Invalid --scroll-speed value: " + val;
+                return false;
+            }
+            options->prefs.scroll_speed = ClampScrollSpeed(s);
+            options->scroll_speed_set = true;
         } else if (flag == "--quality") {
             std::string val;
             if (!consume_value(&val)) return false;
@@ -468,6 +492,7 @@ std::string FormatUsageText() {
            "  --port <port>              Target RFB/VNC TCP port (default: 5900)\n"
            "  --socks5 <host:port>       Optional SOCKS5 proxy (e.g. 127.0.0.1:1055)\n"
            "  --cursor-scale <1.0..4.0>  Vector macOS cursor scale (default: 1.8)\n"
+           "  --scroll-speed <0.5..5.0>  Scroll speed multiplier (default: 2.0)\n"
            "  --quality <mode>           adaptive | sharp | turbo (default: turbo)\n"
            "  --frame-gen <mode>         off | flow | neural (default: neural)\n"
            "  --windowed                 Start in windowed mode instead of borderless fullscreen\n"

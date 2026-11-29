@@ -20,21 +20,26 @@ public:
     static constexpr uint64_t kIdleResetMs = 250u;
     static constexpr float kBasePixelsPerDetent = 84.0f;  // ~70-90px per Windows notch on macOS
 
-    int Accumulate(int delta, uint64_t now_ms) noexcept {
+    int Accumulate(int delta, uint64_t now_ms, float speed_multiplier = 1.0f) noexcept {
         if (delta == 0) {
+            return 0;
+        }
+        const float mult = std::clamp(speed_multiplier, 0.5f, 5.0f);
+        const int scaled_delta = static_cast<int>(std::lround(static_cast<float>(delta) * mult));
+        if (scaled_delta == 0) {
             return 0;
         }
         if (has_last_event_ && now_ms >= last_event_ms_ &&
             (now_ms - last_event_ms_) >= kIdleResetMs) {
             accum_ = 0;
         }
-        if ((accum_ > 0 && delta < 0) || (accum_ < 0 && delta > 0)) {
+        if ((accum_ > 0 && scaled_delta < 0) || (accum_ < 0 && scaled_delta > 0)) {
             accum_ = 0;
         }
         has_last_event_ = true;
         last_event_ms_ = now_ms;
 
-        accum_ += delta;
+        accum_ += scaled_delta;
         const int steps = accum_ / kStepDelta;
         if (steps != 0) {
             accum_ -= steps * kStepDelta;
@@ -43,11 +48,13 @@ public:
     }
 
     // Converts a raw Win32 wheel delta into macOS logical pixels with smooth
-    // velocity-aware acceleration for rapid mouse-wheel spinning (1.0x -> 1.8x).
-    int AccumulatePixels(int delta, uint64_t now_ms) noexcept {
+    // velocity-aware acceleration for rapid mouse-wheel spinning (1.0x -> 1.8x)
+    // scaled by the user's preferred `speed_multiplier` (0.5x .. 5.0x).
+    int AccumulatePixels(int delta, uint64_t now_ms, float speed_multiplier = 1.0f) noexcept {
         if (delta == 0) {
             return 0;
         }
+        const float mult = std::clamp(speed_multiplier, 0.5f, 5.0f);
         const int sign = (delta > 0) ? 1 : -1;
         if (has_last_px_event_ && now_ms >= last_px_event_ms_) {
             const uint64_t dt = now_ms - last_px_event_ms_;
@@ -69,7 +76,8 @@ public:
 
         // 1.0x on single notch, smoothly ramping up to 1.8x during rapid continuous spin.
         const float accel = 1.0f + std::min(0.8f, static_cast<float>(px_burst_streak_) * 0.16f);
-        const float raw_px = (static_cast<float>(delta) * (kBasePixelsPerDetent / 120.0f) * accel) + px_remainder_;
+        const float raw_px =
+            (static_cast<float>(delta) * (kBasePixelsPerDetent / 120.0f) * mult * accel) + px_remainder_;
         int whole_px = static_cast<int>(std::trunc(raw_px));
         if (whole_px == 0 && std::fabs(raw_px) >= 0.5f) {
             whole_px = sign;
@@ -147,6 +155,8 @@ public:
     static constexpr float kDefaultIntervalMs = 46.0f;
     static constexpr float kMinIntervalMs = 16.0f;
     static constexpr float kMaxIntervalMs = 130.0f;
+    static constexpr float kHighFpsBypassEnterMs = 30.0f;
+    static constexpr float kHighFpsBypassExitMs = 38.0f;
     static constexpr float kDecayTauMs = 38.0f;
     static constexpr float kSettleThresholdPx = 0.35f;
 
@@ -510,8 +520,14 @@ public:
         return best_dx;
     }
 
-    // Tightens `dirty_bounds` by trimming stationary sticky headers, footers, sidebars,
-    // and scrollbars so fixed UI chrome NEVER wobbles during text scroll glide.
+    // Extracts the exact contiguous translated-slab bounding box inside `bounds` where pixels
+    // actually moved by (dx, dy) (curr(x, y) != prev(x, y) AND curr(x, y) ≈ prev(x + dx, y + dy)).
+    //
+    // Unlike fixed-fraction edge trimming (which fails when sidebars, split windows, title bars,
+    // or bottom input boxes exceed 1/3 of dirty_bounds, or when a menubar clock/scrollbar changes
+    // in the same frame), this strictly isolates ONLY the moving document viewport and returns an
+    // empty ScrollRegion{0, 0, 0, 0} if no clean translated slab exists so stationary UI chrome
+    // NEVER shifts or wobbles.
     static ScrollRegion RefineScrollRegion(const uint8_t* prev_bgra,
                                            const uint8_t* curr_bgra,
                                            uint32_t fb_w,
@@ -520,97 +536,276 @@ public:
                                            const ScrollRegion& bounds,
                                            int dx,
                                            int dy) noexcept {
-        if (!prev_bgra || !curr_bgra || (dx == 0 && dy == 0)) {
-            return bounds;
+        if (!prev_bgra || !curr_bgra || (dx == 0 && dy == 0) ||
+            fb_w == 0 || fb_h == 0 || stride_bytes < fb_w * 4u) {
+            return ScrollRegion{};
         }
-        const uint32_t rx = std::min(bounds.x, fb_w);
-        const uint32_t ry = std::min(bounds.y, fb_h);
+        if (bounds.x >= fb_w || bounds.y >= fb_h) {
+            return ScrollRegion{};
+        }
+        const uint32_t rx = bounds.x;
+        const uint32_t ry = bounds.y;
         const uint32_t rw = std::min(bounds.w, fb_w - rx);
         const uint32_t rh = std::min(bounds.h, fb_h - ry);
         if (rw < kMinRegionWidth || rh < kMinRegionHeight) {
-            return bounds;
+            return ScrollRegion{};
         }
 
-        auto luma_at = [&](const uint8_t* fb, uint32_t x, uint32_t y) noexcept -> int {
-            const size_t off = static_cast<size_t>(y) * stride_bytes + static_cast<size_t>(x) * 4u;
-            return (static_cast<int>(fb[off]) +
-                    static_cast<int>(fb[off + 1]) * 2 +
-                    static_cast<int>(fb[off + 2])) >> 2;
+        auto rgb_diff = [&](const uint8_t* a, uint32_t ax, uint32_t ay,
+                            const uint8_t* b, uint32_t bx, uint32_t by) noexcept -> int {
+            const size_t oa = static_cast<size_t>(ay) * stride_bytes + static_cast<size_t>(ax) * 4u;
+            const size_t ob = static_cast<size_t>(by) * stride_bytes + static_cast<size_t>(bx) * 4u;
+            return std::abs(static_cast<int>(a[oa + 0]) - static_cast<int>(b[ob + 0])) +
+                   std::abs(static_cast<int>(a[oa + 1]) - static_cast<int>(b[ob + 1])) +
+                   std::abs(static_cast<int>(a[oa + 2]) - static_cast<int>(b[ob + 2]));
         };
 
-        // Helper: returns true if edge row `y` (inside [probe_x0, probe_x1)) is unchanged between frames
-        // (covers both textured sticky headers/footers and static solid chrome margins).
-        const uint32_t probe_x0 = rx + rw / 6u;
-        const uint32_t probe_x1 = rx + rw - rw / 6u;
-        const uint32_t x_step = std::max<uint32_t>(4u, (probe_x1 - probe_x0) / 32u);
-        auto is_row_stationary = [&](uint32_t y) noexcept -> bool {
-            uint64_t diff_static = 0;
-            uint64_t n = 0;
-            for (uint32_t x = probe_x0; x < probe_x1; x += x_step) {
-                diff_static += static_cast<uint64_t>(std::abs(luma_at(curr_bgra, x, y) - luma_at(prev_bgra, x, y)));
-                ++n;
+        auto classify_px = [&](uint32_t x, uint32_t y, bool* out_changed, bool* out_translated) noexcept {
+            const int d_static = rgb_diff(curr_bgra, x, y, prev_bgra, x, y);
+            const bool changed = (d_static >= 24);
+            *out_changed = changed;
+            if (!changed) {
+                *out_translated = false;
+                return;
             }
-            if (n == 0) return false;
-            return (static_cast<float>(diff_static) / static_cast<float>(n)) <= 1.8f;
+            const int px = static_cast<int>(x) + dx;
+            const int py = static_cast<int>(y) + dy;
+            if (px < static_cast<int>(rx) || px >= static_cast<int>(rx + rw) ||
+                py < static_cast<int>(ry) || py >= static_cast<int>(ry + rh)) {
+                *out_translated = false;
+                return;
+            }
+            const int d_shift = rgb_diff(curr_bgra, x, y, prev_bgra, static_cast<uint32_t>(px), static_cast<uint32_t>(py));
+            *out_translated = (d_shift <= 20) && (d_shift * 3 <= d_static);
         };
 
-        uint32_t top = ry;
-        uint32_t bottom = ry + rh;
-        const uint32_t max_trim_y = rh / 3u;
-        // Trim sticky header rows from top (in 2px steps for speed)
-        for (uint32_t step = 0; step + 2u < max_trim_y && top + kMinRegionHeight < bottom; step += 2u) {
-            if (is_row_stationary(top)) {
-                top += 2u;
-            } else {
-                break;
-            }
-        }
-        // Trim stationary status bar / footer rows from bottom
-        for (uint32_t step = 0; step + 2u < max_trim_y && top + kMinRegionHeight < bottom; step += 2u) {
-            if (is_row_stationary(bottom - 1u)) {
-                bottom -= 2u;
-            } else {
-                break;
-            }
-        }
+        // Finds the largest contiguous span [best_start, best_end) of active translated indices,
+        // allowing blank uniform-background gaps up to `max_blank_gap` steps ONLY when both sides
+        // have translated content, while treating stationary textured UI chrome as an impenetrable wall.
+        auto find_best_run = [](const std::vector<uint32_t>& trans_cnt,
+                                const std::vector<uint32_t>& static_tex_cnt,
+                                uint32_t min_active_cnt,
+                                uint32_t max_blank_gap,
+                                uint32_t* out_start,
+                                uint32_t* out_end) noexcept -> bool {
+            const uint32_t n = static_cast<uint32_t>(trans_cnt.size());
+            uint32_t best_s = 0;
+            uint32_t best_e = 0;
+            uint64_t best_score = 0;
 
-        // Trim stationary left sidebar / right scrollbar columns (both textured and solid chrome)
-        const uint32_t probe_y0 = top + (bottom - top) / 6u;
-        const uint32_t probe_y1 = bottom - (bottom - top) / 6u;
-        const uint32_t y_step = std::max<uint32_t>(4u, (probe_y1 - probe_y0) / 32u);
-        auto is_col_stationary = [&](uint32_t x) noexcept -> bool {
-            uint64_t diff_static = 0;
-            uint64_t n = 0;
-            for (uint32_t y = probe_y0; y < probe_y1; y += y_step) {
-                diff_static += static_cast<uint64_t>(std::abs(luma_at(curr_bgra, x, y) - luma_at(prev_bgra, x, y)));
-                ++n;
+            bool in_run = false;
+            uint32_t cur_s = 0;
+            uint32_t cur_last_active = 0;
+            uint64_t cur_score = 0;
+            uint32_t blank_gap = 0;
+
+            auto commit_run = [&]() noexcept {
+                if (!in_run) return;
+                const uint32_t e = cur_last_active + 1u;
+                if (cur_score > best_score || (cur_score == best_score && (e - cur_s) > (best_e - best_s))) {
+                    best_s = cur_s;
+                    best_e = e;
+                    best_score = cur_score;
+                }
+                in_run = false;
+                cur_score = 0;
+                blank_gap = 0;
+            };
+
+            for (uint32_t i = 0; i < n; ++i) {
+                const bool active = (trans_cnt[i] >= min_active_cnt);
+                const bool hard_chrome = (!active && static_tex_cnt[i] >= 3u);
+                if (active) {
+                    if (!in_run) {
+                        in_run = true;
+                        cur_s = i;
+                        cur_score = 0;
+                    }
+                    cur_last_active = i;
+                    cur_score += trans_cnt[i];
+                    blank_gap = 0;
+                } else if (in_run) {
+                    if (hard_chrome) {
+                        commit_run();
+                    } else {
+                        ++blank_gap;
+                        if (blank_gap > max_blank_gap) {
+                            commit_run();
+                        }
+                    }
+                }
             }
-            if (n == 0) return false;
-            return (static_cast<float>(diff_static) / static_cast<float>(n)) <= 1.8f;
+            commit_run();
+
+            if (best_score == 0 || best_e <= best_s) {
+                return false;
+            }
+            *out_start = best_s;
+            *out_end = best_e;
+            return true;
         };
 
-        uint32_t left = rx;
-        uint32_t right = rx + rw;
-        const uint32_t max_trim_x = rw / 3u;
-        for (uint32_t step = 0; step + 2u < max_trim_x && left + kMinRegionWidth < right; step += 2u) {
-            if (is_col_stationary(left)) {
-                left += 2u;
-            } else {
-                break;
-            }
+        constexpr uint32_t kStep = 2u;
+        const uint32_t n_rows = (rh + kStep - 1u) / kStep;
+        const uint32_t n_cols = (rw + kStep - 1u) / kStep;
+        if (n_rows < 16u || n_cols < 16u) {
+            return ScrollRegion{};
         }
-        for (uint32_t step = 0; step + 2u < max_trim_x && left + kMinRegionWidth < right; step += 2u) {
-            if (is_col_stationary(right - 1u)) {
-                right -= 2u;
-            } else {
-                break;
+
+        // Pass 1: Coarse row scan across [rx, rx + rw) to locate the vertical band of the translated slab.
+        // Do NOT treat full-width stationary texture (e.g. a side-by-side sidebar) as a vertical wall
+        // on blank inter-line gaps before [left, right) is known; Pass 3 trims top/bottom chrome strictly
+        // inside [left, right).
+        const uint32_t x_probe_step = std::max<uint32_t>(kStep, (rw / 96u) & ~1u);
+        std::vector<uint32_t> row_trans(n_rows, 0u);
+        std::vector<uint32_t> row_no_wall(n_rows, 0u);
+        for (uint32_t ri = 0; ri < n_rows; ++ri) {
+            const uint32_t y = ry + ri * kStep;
+            for (uint32_t x = rx; x < rx + rw; x += x_probe_step) {
+                bool changed = false;
+                bool translated = false;
+                classify_px(x, y, &changed, &translated);
+                if (translated) {
+                    ++row_trans[ri];
+                }
             }
         }
 
-        if (right > left + kMinRegionWidth && bottom > top + kMinRegionHeight) {
-            return ScrollRegion{left, top, right - left, bottom - top};
+        uint32_t r1_s = 0, r1_e = 0;
+        const uint32_t max_row_gap = std::min<uint32_t>(64u, n_rows / 4u);
+        if (!find_best_run(row_trans, row_no_wall, 2u, max_row_gap, &r1_s, &r1_e)) {
+            return ScrollRegion{};
         }
-        return ScrollRegion{rx, ry, rw, rh};
+        const uint32_t band_y0 = ry + r1_s * kStep;
+        const uint32_t band_y1 = std::min(ry + rh, ry + r1_e * kStep);
+        if (band_y1 <= band_y0 + 16u) {
+            return ScrollRegion{};
+        }
+
+        // Pass 2: Column scan strictly inside [band_y0, band_y1) so menubars/footers/headers
+        // never pollute horizontal bounds, and wide sidebars/split windows (> 1/3 width) trim 100%.
+        const uint32_t y_probe_step = std::max<uint32_t>(kStep, ((band_y1 - band_y0) / 80u) & ~1u);
+        std::vector<uint32_t> col_trans(n_cols, 0u);
+        std::vector<uint32_t> col_changed(n_cols, 0u);
+        std::vector<uint32_t> col_static_tex(n_cols, 0u);
+        for (uint32_t ci = 0; ci < n_cols; ++ci) {
+            const uint32_t x = rx + ci * kStep;
+            for (uint32_t y = band_y0; y < band_y1; y += y_probe_step) {
+                bool changed = false;
+                bool translated = false;
+                classify_px(x, y, &changed, &translated);
+                if (changed) ++col_changed[ci];
+                if (translated) {
+                    ++col_trans[ci];
+                } else if (!changed && y >= band_y0 + 4u) {
+                    if (rgb_diff(curr_bgra, x, y, curr_bgra, x, y - 4u) >= 24) {
+                        ++col_static_tex[ci];
+                    }
+                }
+            }
+        }
+
+        const uint32_t num_y_probes = (band_y1 - band_y0 + y_probe_step - 1u) / y_probe_step;
+        const uint32_t min_col_active = std::max<uint32_t>(3u, num_y_probes / 16u);
+        for (uint32_t ci = 0; ci < n_cols; ++ci) {
+            if (col_trans[ci] * 2u < col_changed[ci]) {
+                col_trans[ci] = 0u;
+            }
+        }
+
+        uint32_t c_s = 0, c_e = 0;
+        const uint32_t max_col_gap = std::min<uint32_t>(64u, n_cols / 4u);
+        if (!find_best_run(col_trans, col_static_tex, min_col_active, max_col_gap, &c_s, &c_e)) {
+            return ScrollRegion{};
+        }
+        // Extend horizontally into entering edge strip ONLY when scrolling horizontally (dx != 0)
+        // and ONLY across changed non-chrome columns.
+        if (dx > 0) {
+            const uint32_t max_ext = std::min<uint32_t>(n_cols, c_e + (static_cast<uint32_t>(dx) + 2u) / kStep + 1u);
+            uint32_t best_ext = c_e;
+            for (uint32_t ci = c_e; ci < max_ext; ++ci) {
+                if (col_changed[ci] == 0 && col_static_tex[ci] >= 3u) break;
+                if (col_changed[ci] >= 2u) best_ext = ci + 1u;
+            }
+            c_e = best_ext;
+        } else if (dx < 0) {
+            const uint32_t ext_steps = (static_cast<uint32_t>(-dx) + 2u) / kStep + 1u;
+            const uint32_t min_ext = (c_s > ext_steps) ? (c_s - ext_steps) : 0u;
+            uint32_t best_ext = c_s;
+            for (uint32_t ci = c_s; ci > min_ext; --ci) {
+                const uint32_t idx = ci - 1u;
+                if (col_changed[idx] == 0 && col_static_tex[idx] >= 3u) break;
+                if (col_changed[idx] >= 2u) best_ext = idx;
+            }
+            c_s = best_ext;
+        }
+
+        const uint32_t left = rx + c_s * kStep;
+        const uint32_t right = std::min(rx + rw, rx + c_e * kStep);
+        if (right <= left || (right - left) < kMinRegionWidth) {
+            return ScrollRegion{};
+        }
+
+        // Pass 3: Re-scan rows STRICTLY inside [left, right) so sidebars, split windows,
+        // and right-edge scrollbars cannot affect top/bottom boundaries.
+        const uint32_t x_inner_step = std::max<uint32_t>(kStep, ((right - left) / 64u) & ~1u);
+        std::vector<uint32_t> row_trans2(n_rows, 0u);
+        std::vector<uint32_t> row_changed2(n_rows, 0u);
+        std::vector<uint32_t> row_static_tex2(n_rows, 0u);
+        for (uint32_t ri = 0; ri < n_rows; ++ri) {
+            const uint32_t y = ry + ri * kStep;
+            for (uint32_t x = left; x < right; x += x_inner_step) {
+                bool changed = false;
+                bool translated = false;
+                classify_px(x, y, &changed, &translated);
+                if (changed) ++row_changed2[ri];
+                if (translated) {
+                    ++row_trans2[ri];
+                } else if (!changed && x >= left + 4u) {
+                    if (rgb_diff(curr_bgra, x, y, curr_bgra, x - 4u, y) >= 24) {
+                        ++row_static_tex2[ri];
+                    }
+                }
+            }
+        }
+
+        for (uint32_t ri = 0; ri < n_rows; ++ri) {
+            if (row_trans2[ri] * 2u < row_changed2[ri]) {
+                row_trans2[ri] = 0u;
+            }
+        }
+
+        uint32_t r2_s = 0, r2_e = 0;
+        if (!find_best_run(row_trans2, row_static_tex2, 2u, max_row_gap, &r2_s, &r2_e)) {
+            return ScrollRegion{};
+        }
+        // Extend vertically into entering edge strip ONLY across changed non-chrome rows (up to |dy|).
+        if (dy > 0) {
+            const uint32_t max_ext = std::min<uint32_t>(n_rows, r2_e + (static_cast<uint32_t>(dy) + 2u) / kStep + 1u);
+            uint32_t best_ext = r2_e;
+            for (uint32_t ri = r2_e; ri < max_ext; ++ri) {
+                if (row_changed2[ri] == 0 && row_static_tex2[ri] >= 3u) break;
+                if (row_changed2[ri] >= 2u) best_ext = ri + 1u;
+            }
+            r2_e = best_ext;
+        } else if (dy < 0) {
+            const uint32_t ext_steps = (static_cast<uint32_t>(-dy) + 2u) / kStep + 1u;
+            const uint32_t min_ext = (r2_s > ext_steps) ? (r2_s - ext_steps) : 0u;
+            uint32_t best_ext = r2_s;
+            for (uint32_t ri = r2_s; ri > min_ext; --ri) {
+                const uint32_t idx = ri - 1u;
+                if (row_changed2[idx] == 0 && row_static_tex2[idx] >= 3u) break;
+                if (row_changed2[idx] >= 2u) best_ext = idx;
+            }
+            r2_s = best_ext;
+        }
+
+        const uint32_t top = ry + r2_s * kStep;
+        const uint32_t bottom = std::min(ry + rh, ry + r2_e * kStep);
+        if (bottom <= top || (bottom - top) < kMinRegionHeight) {
+            return ScrollRegion{};
+        }
+        return ScrollRegion{left, top, right - left, bottom - top};
     }
 
     // Processes an incoming framebuffer update. Returns true if smooth scroll interpolation activated.
@@ -621,6 +816,29 @@ public:
                         uint32_t fb_h,
                         uint32_t stride_bytes,
                         const ScrollRegion& dirty_bounds) noexcept {
+        // Track live inter-frame RFB cadence continuously (even outside wheel bursts)
+        // so high-FPS links (>= ~33 FPS) automatically bypass synthetic scroll glide
+        // just like FrameGen auto-bypass, delivering 100% untouched native frames.
+        if (has_last_any_frame_ && now_ms > last_any_frame_ms_) {
+            const float raw_dt = static_cast<float>(now_ms - last_any_frame_ms_);
+            if (raw_dt >= 8.0f && raw_dt <= 240.0f) {
+                const float clamped_dt = std::clamp(raw_dt, kMinIntervalMs, kMaxIntervalMs);
+                frame_cadence_ms_ = frame_cadence_ms_ * 0.65f + clamped_dt * 0.35f;
+                if (!high_fps_bypass_ && frame_cadence_ms_ <= kHighFpsBypassEnterMs) {
+                    high_fps_bypass_ = true;
+                } else if (high_fps_bypass_ && frame_cadence_ms_ >= kHighFpsBypassExitMs) {
+                    high_fps_bypass_ = false;
+                }
+            }
+        }
+        has_last_any_frame_ = true;
+        last_any_frame_ms_ = now_ms;
+
+        if (high_fps_bypass_) {
+            ResetAnimation();
+            return false;
+        }
+
         if (!IsWheelActive(now_ms)) {
             if (dirty_bounds.w >= kMinRegionWidth && dirty_bounds.h >= kMinRegionHeight) {
                 ResetAnimation();
@@ -651,7 +869,15 @@ public:
             return false;
         }
 
-        // Update live inter-frame scroll arrival interval EMA for velocity-matched gliding
+        const ScrollRegion tightened = RefineScrollRegion(
+            prev_bgra, curr_bgra, fb_w, fb_h, stride_bytes, dirty_bounds, dx, dy);
+        if (tightened.w < kMinRegionWidth || tightened.h < kMinRegionHeight) {
+            ResetAnimation();
+            return false;
+        }
+
+        // Update live inter-frame scroll arrival interval EMA strictly on confirmed scroll frames
+        // for velocity-matched spring gliding.
         if (has_last_scroll_frame_ && now_ms > last_scroll_frame_ms_) {
             const float raw_dt = static_cast<float>(now_ms - last_scroll_frame_ms_);
             if (raw_dt >= 8.0f && raw_dt <= 240.0f) {
@@ -661,9 +887,6 @@ public:
         }
         has_last_scroll_frame_ = true;
         last_scroll_frame_ms_ = now_ms;
-
-        const ScrollRegion tightened = RefineScrollRegion(
-            prev_bgra, curr_bgra, fb_w, fb_h, stride_bytes, dirty_bounds, dx, dy);
 
         float next_ox = static_cast<float>(dx);
         float next_oy = static_cast<float>(dy);
@@ -768,23 +991,32 @@ public:
         prefer_horizontal_ = false;
         last_wheel_ms_ = 0;
         last_tick_ms_ = 0;
+        has_last_any_frame_ = false;
+        last_any_frame_ms_ = 0;
+        frame_cadence_ms_ = kDefaultIntervalMs;
         has_last_scroll_frame_ = false;
         last_scroll_frame_ms_ = 0;
         ema_interval_ms_ = kDefaultIntervalMs;
+        high_fps_bypass_ = false;
     }
 
     const ScrollVisualState& state() const noexcept { return state_; }
     bool IsAnimating() const noexcept { return state_.active; }
     float ema_interval_ms() const noexcept { return ema_interval_ms_; }
+    bool high_fps_bypass() const noexcept { return high_fps_bypass_; }
 
 private:
     bool has_wheel_ = false;
     bool prefer_horizontal_ = false;
     uint64_t last_wheel_ms_ = 0;
     uint64_t last_tick_ms_ = 0;
+    bool has_last_any_frame_ = false;
+    uint64_t last_any_frame_ms_ = 0;
+    float frame_cadence_ms_ = kDefaultIntervalMs;
     bool has_last_scroll_frame_ = false;
     uint64_t last_scroll_frame_ms_ = 0;
     float ema_interval_ms_ = kDefaultIntervalMs;
+    bool high_fps_bypass_ = false;
     float vel_x_ = 0.0f;
     float vel_y_ = 0.0f;
     ScrollVisualState state_{};

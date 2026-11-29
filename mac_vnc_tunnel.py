@@ -878,6 +878,8 @@ def cmd_connect(args: argparse.Namespace) -> int:
             native_extra_args.append("--windowed")
         if args.cursor_scale is not None:
             native_extra_args.extend(["--cursor-scale", str(args.cursor_scale)])
+        if getattr(args, "scroll_speed", None) is not None:
+            native_extra_args.extend(["--scroll-speed", str(args.scroll_speed)])
         if args.quality:
             native_extra_args.extend(["--quality", args.quality])
         if args.frame_gen:
@@ -1092,6 +1094,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Vector macOS cursor scale (1.0..4.0) for mac-mirror-viewer.exe.",
+    )
+    parser.add_argument(
+        "--scroll-speed",
+        type=float,
+        default=None,
+        help="Scroll speed multiplier (0.5..5.0) for mac-mirror-viewer.exe.",
     )
     parser.add_argument(
         "--quality",
