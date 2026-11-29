@@ -1215,11 +1215,39 @@ void TestKeyMapClipboardAndCliOptions() {
     CHECK_EQ(r_upper[0].keysym, static_cast<uint32_t>('R'));
     km.ProcessKeyUp('R', 0x13, false, false, shift_mods, 0, 7070);
 
-    // 9. Clipboard line ending normalization helpers
+    // 9. Clipboard line ending normalization + Base64 UTF-8 helper clipboard transport
     CHECK_EQ(NormalizeLineEndingsToLf("a\r\nb\rc\nd"), std::string("a\nb\nc\nd"));
     CHECK_EQ(NormalizeLineEndingsToCrlf("a\nb\r\nc\rd"), std::string("a\r\nb\r\nc\r\nd"));
     CHECK_EQ(NormalizeLineEndingsToLf("한글\r\n테스트"), std::string("한글\n테스트"));
     CHECK_EQ(NormalizeLineEndingsToCrlf("한글\n테스트"), std::string("한글\r\n테스트"));
+
+    {
+        const std::vector<std::string> samples = {
+            "",
+            "a",
+            "ab",
+            "abc",
+            "안녕하세요 🚀\n줄바꿈 테스트! 123",
+        };
+        for (const auto& s : samples) {
+            const std::string enc = Base64Encode(s);
+            std::string dec;
+            CHECK_TRUE(Base64Decode(enc, &dec));
+            CHECK_EQ(dec, s);
+        }
+        std::string bad;
+        CHECK_TRUE(!Base64Decode("abc", &bad));       // invalid length
+        CHECK_TRUE(!Base64Decode("ab!=", &bad));      // invalid char
+        CHECK_TRUE(!Base64Decode("AA==AA==", &bad));  // mid-stream padding
+
+        const std::string utf8_msg = "한글 클립보드 복사 & 붙여넣기 ✅\nLine 2";
+        const std::string clip_json =
+            "{\"v\":1,\"type\":\"clipboard\",\"b64\":\"" + Base64Encode(utf8_msg) + "\"}";
+        std::string parsed_clip;
+        CHECK_TRUE(ParseHelperClipboardJson(clip_json, &parsed_clip));
+        CHECK_EQ(parsed_clip, utf8_msg);
+        CHECK_TRUE(!ParseHelperClipboardJson("{\"v\":1,\"editable\":true,\"lang\":\"ko\"}", &parsed_clip));
+    }
 
     // 10. UiPrefs & CLI flags for swap_ctrl_cmd & built-in Turbo + Neural defaults
     ConnectionConfig default_conn{};

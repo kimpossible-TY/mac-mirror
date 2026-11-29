@@ -147,6 +147,102 @@ bool ExtractArrayRange(const std::string& json, const char* key, size_t* out_beg
 
 }  // namespace
 
+std::string Base64Encode(const std::string& input) {
+    static constexpr char kAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((input.size() + 2u) / 3u) * 4u);
+    size_t i = 0;
+    while (i < input.size()) {
+        const uint32_t b0 = static_cast<uint8_t>(input[i++]);
+        const bool has_b1 = (i < input.size());
+        const uint32_t b1 = has_b1 ? static_cast<uint8_t>(input[i++]) : 0u;
+        const bool has_b2 = (i < input.size());
+        const uint32_t b2 = has_b2 ? static_cast<uint8_t>(input[i++]) : 0u;
+        const uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push_back(kAlphabet[(triple >> 18) & 0x3Fu]);
+        out.push_back(kAlphabet[(triple >> 12) & 0x3Fu]);
+        out.push_back(has_b1 ? kAlphabet[(triple >> 6) & 0x3Fu] : '=');
+        out.push_back(has_b2 ? kAlphabet[triple & 0x3Fu] : '=');
+    }
+    return out;
+}
+
+bool Base64Decode(const std::string& b64, std::string* out) {
+    if (!out) return false;
+    out->clear();
+    if (b64.empty()) return true;
+
+    auto decode_char = [](unsigned char c) noexcept -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+
+    std::string clean;
+    clean.reserve(b64.size());
+    for (unsigned char c : b64) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            continue;
+        }
+        clean.push_back(static_cast<char>(c));
+    }
+    if (clean.empty()) return true;
+    if ((clean.size() % 4u) != 0u) return false;
+
+    out->reserve((clean.size() / 4u) * 3u);
+    for (size_t i = 0; i < clean.size(); i += 4u) {
+        const unsigned char c0 = static_cast<unsigned char>(clean[i + 0]);
+        const unsigned char c1 = static_cast<unsigned char>(clean[i + 1]);
+        const unsigned char c2 = static_cast<unsigned char>(clean[i + 2]);
+        const unsigned char c3 = static_cast<unsigned char>(clean[i + 3]);
+
+        const int v0 = decode_char(c0);
+        const int v1 = decode_char(c1);
+        if (v0 < 0 || v1 < 0) return false;
+
+        if (c2 == '=') {
+            if (c3 != '=' || (i + 4u) != clean.size()) return false;
+            out->push_back(static_cast<char>((v0 << 2) | (v1 >> 4)));
+        } else if (c3 == '=') {
+            if ((i + 4u) != clean.size()) return false;
+            const int v2 = decode_char(c2);
+            if (v2 < 0) return false;
+            out->push_back(static_cast<char>((v0 << 2) | (v1 >> 4)));
+            out->push_back(static_cast<char>(((v1 & 0x0F) << 4) | (v2 >> 2)));
+        } else {
+            const int v2 = decode_char(c2);
+            const int v3 = decode_char(c3);
+            if (v2 < 0 || v3 < 0) return false;
+            out->push_back(static_cast<char>((v0 << 2) | (v1 >> 4)));
+            out->push_back(static_cast<char>(((v1 & 0x0F) << 4) | (v2 >> 2)));
+            out->push_back(static_cast<char>(((v2 & 0x03) << 6) | v3));
+        }
+    }
+    return true;
+}
+
+bool ParseHelperClipboardJson(const std::string& json_line, std::string* out_utf8) {
+    if (!out_utf8) return false;
+    std::string type;
+    if (!ExtractString(json_line, "type", &type) || type != "clipboard") {
+        return false;
+    }
+    std::string b64;
+    if (!ExtractString(json_line, "b64", &b64) || b64.empty() || b64.size() > 750000u) {
+        return false;
+    }
+    std::string decoded;
+    if (!Base64Decode(b64, &decoded) || decoded.empty() || decoded.size() > 512u * 1024u) {
+        return false;
+    }
+    *out_utf8 = std::move(decoded);
+    return true;
+}
+
 bool ParseRemoteTextContextJson(const std::string& json_line, RemoteTextContext* out_ctx) {
     if (!out_ctx) return false;
     float ver = 0.0f;
@@ -460,6 +556,23 @@ bool TextHelperClient::SendScrollPixels(int32_t dy, int32_t dx) {
     return transport_.SendAll(cmd.data(), cmd.size());
 }
 
+void TextHelperClient::SetClipboardCallback(std::function<void(const std::string& utf8_text)> cb) {
+    std::lock_guard<std::mutex> lk(cb_mutex_);
+    clipboard_cb_ = std::move(cb);
+}
+
+bool TextHelperClient::SendClipboardUtf8(const std::string& utf8_text) {
+    if (!connected_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (utf8_text.empty() || utf8_text.size() > 512u * 1024u) {
+        return false;
+    }
+    const std::string b64 = Base64Encode(utf8_text);
+    const std::string cmd = "{\"cmd\":\"set_clipboard\",\"b64\":\"" + b64 + "\"}\n";
+    return transport_.SendAll(cmd.data(), cmd.size());
+}
+
 RemoteTextContext TextHelperClient::GetSnapshot(uint64_t max_age_ms) const {
     RemoteTextContext snap{};
     {
@@ -512,17 +625,29 @@ void TextHelperClient::WorkerMain(std::string host, uint16_t port, std::string s
             }
             if (ch == '\n') {
                 if (!line_buf.empty()) {
-                    RemoteTextContext parsed{};
-                    if (ParseRemoteTextContextJson(line_buf, &parsed)) {
-                        std::lock_guard<std::mutex> lk(ctx_mutex_);
-                        parsed.seq = ++seq_counter_;
-                        parsed.updated_steady_ms = SteadyNowMs();
-                        ctx_ = std::move(parsed);
+                    std::string clip_utf8;
+                    if (ParseHelperClipboardJson(line_buf, &clip_utf8)) {
+                        std::function<void(const std::string&)> cb;
+                        {
+                            std::lock_guard<std::mutex> lk(cb_mutex_);
+                            cb = clipboard_cb_;
+                        }
+                        if (cb) {
+                            cb(clip_utf8);
+                        }
+                    } else {
+                        RemoteTextContext parsed{};
+                        if (ParseRemoteTextContextJson(line_buf, &parsed)) {
+                            std::lock_guard<std::mutex> lk(ctx_mutex_);
+                            parsed.seq = ++seq_counter_;
+                            parsed.updated_steady_ms = SteadyNowMs();
+                            ctx_ = std::move(parsed);
+                        }
                     }
                     line_buf.clear();
                 }
             } else if (ch != '\r') {
-                if (line_buf.size() < 8192u) {
+                if (line_buf.size() < 1536u * 1024u) {
                     line_buf.push_back(ch);
                 } else {
                     line_buf.clear();

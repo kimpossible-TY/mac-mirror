@@ -3,6 +3,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -73,6 +74,14 @@ struct RemoteTextContext {
 // Returns true if the line was valid v1 context JSON.
 bool ParseRemoteTextContextJson(const std::string& json_line, RemoteTextContext* out_ctx);
 
+// Base64 helpers for lossless UTF-8 clipboard transport over the NDJSON side-channel.
+std::string Base64Encode(const std::string& input);
+bool Base64Decode(const std::string& b64, std::string* out);
+
+// Parses a Mac -> Windows clipboard push line ({"v":1,"type":"clipboard","b64":"..."})
+// emitted by mac-mirror-helper into out_utf8.
+bool ParseHelperClipboardJson(const std::string& json_line, std::string* out_utf8);
+
 // Maps a display from ctx.displays[display_index] (in CoreGraphics global logical coordinates
 // relative to ctx.desktop_x/y/w/h) into clamped RFB framebuffer pixel coordinates.
 // Returns false if display_index is out of bounds or desktop/fb dimensions are invalid.
@@ -108,6 +117,13 @@ public:
     // Returns true if transmitted over an active helper connection, false to fall back to RFB wheel clicks.
     bool SendScrollPixels(int32_t dy, int32_t dx);
 
+    // Registers callback invoked on worker thread when Mac NSPasteboard changes.
+    void SetClipboardCallback(std::function<void(const std::string& utf8_text)> cb);
+
+    // Sends lossless UTF-8 clipboard text to mac-mirror-helper (NSPasteboard.general).
+    // Returns true if transmitted over an active helper connection, false to fall back to RFB ClientCutText.
+    bool SendClipboardUtf8(const std::string& utf8_text);
+
     // Returns a thread-safe snapshot of the latest context.
     // Marks `connected = false` if disconnected or stale (> max_age_ms).
     RemoteTextContext GetSnapshot(uint64_t max_age_ms = 3500u) const;
@@ -130,6 +146,9 @@ private:
     mutable std::mutex ctx_mutex_;
     RemoteTextContext ctx_{};
     uint64_t seq_counter_ = 0;
+
+    std::mutex cb_mutex_;
+    std::function<void(const std::string& utf8_text)> clipboard_cb_;
 };
 
 }  // namespace mac_mirror

@@ -498,7 +498,11 @@ void ViewerApp::SyncLocalClipboardToRemote(bool force) {
 
     last_synced_clipboard_utf8_ = utf8;
     has_written_remote_clipboard_ = false;
-    session_->SendClientCutText(utf8);
+    // Prefer lossless UTF-8 side-channel via mac-mirror-helper; sending RFB ClientCutText
+    // in parallel would cause macOS screensharingd to overwrite NSPasteboard with Latin-1.
+    if (!helper_client_.SendClipboardUtf8(utf8)) {
+        session_->SendClientCutText(utf8);
+    }
 }
 
 bool ViewerApp::TryWriteWindowsClipboardText(const std::wstring& wide_text) {
@@ -613,6 +617,7 @@ void ViewerApp::CancelPendingAuth() {
 
 void ViewerApp::StopSession() {
     CancelPendingAuth();
+    helper_client_.SetClipboardCallback(nullptr);
     helper_client_.Stop();
     magic_overlay_.Dismiss();
     last_observed_cursor_gen_ = 0;
@@ -685,6 +690,9 @@ void ViewerApp::StartSession() {
     };
 
     cb.on_server_cut_text = [this](const std::string& text) {
+        if (helper_client_.IsConnected()) {
+            return;
+        }
         {
             std::lock_guard<std::mutex> lk(clipboard_mutex_);
             pending_server_clipboard_ = text;
@@ -694,6 +702,17 @@ void ViewerApp::StartSession() {
             PostMessageW(hwnd_, kWmAppServerClipboard, 0, 0);
         }
     };
+
+    helper_client_.SetClipboardCallback([this](const std::string& utf8_text) {
+        {
+            std::lock_guard<std::mutex> lk(clipboard_mutex_);
+            pending_server_clipboard_ = utf8_text;
+            has_pending_server_clipboard_ = true;
+        }
+        if (hwnd_) {
+            PostMessageW(hwnd_, kWmAppServerClipboard, 0, 0);
+        }
+    });
 
     cb.on_error = [this](const std::string& err, bool is_auth_failure) {
         {
@@ -1669,6 +1688,9 @@ void ViewerApp::UpdateAnimationsAndTimers(uint64_t now_ms) {
             helper_snap, renderer_.remote_fb_width(), renderer_.remote_fb_height(), now_ms);
         if (helper_snap.connected != last_helper_connected_) {
             last_helper_connected_ = helper_snap.connected;
+            if (last_helper_connected_) {
+                SyncLocalClipboardToRemote(true);
+            }
             if (hud_reveal_ > 0.01f) {
                 needs_render_ = true;
             }
