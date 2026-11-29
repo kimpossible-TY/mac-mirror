@@ -1210,7 +1210,7 @@ void TestScrollMotionInterpolator() {
     const ScrollRegion full_region{0, 0, kW, kH};
 
     // Synthetic non-periodic code-editor-like texture (unique horizontal stripes per row)
-    auto fill_doc_pattern = [](std::vector<uint8_t>* buf, int y_shift) {
+    auto fill_doc_pattern = [&](std::vector<uint8_t>* buf, int y_shift) {
         buf->assign(static_cast<size_t>(kH) * kStride, 0xFFu);
         for (uint32_t y = 0; y < kH; ++y) {
             const int doc_y = static_cast<int>(y) + y_shift;
