@@ -183,10 +183,17 @@ bool D3DRenderer::Initialize(HWND hwnd, uint32_t width, uint32_t height, float d
         }
     }
 
-    // Prevent DXGI from intercepting Alt+Enter exclusive fullscreen transitions.
+    // Prevent DXGI from intercepting Alt+Enter exclusive fullscreen transitions and cap frame queue latency to 1
+    // so slow FrameGen frames never build up a 3-frame cursor tracking backlog.
     IDXGIDevice* dxgi_device = nullptr;
     if (SUCCEEDED(d3d_device_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_device))) &&
         dxgi_device) {
+        IDXGIDevice1* dxgi_dev1 = nullptr;
+        if (SUCCEEDED(dxgi_device->QueryInterface(__uuidof(IDXGIDevice1), reinterpret_cast<void**>(&dxgi_dev1))) &&
+            dxgi_dev1) {
+            dxgi_dev1->SetMaximumFrameLatency(1u);
+            dxgi_dev1->Release();
+        }
         IDXGIAdapter* adapter = nullptr;
         if (SUCCEEDED(dxgi_device->GetAdapter(&adapter)) && adapter) {
             IDXGIFactory* dxgi_factory = nullptr;
@@ -204,7 +211,7 @@ bool D3DRenderer::Initialize(HWND hwnd, uint32_t width, uint32_t height, float d
         return false;
     }
 #if MAC_MIRROR_HAS_FRAME_INTERPOLATOR
-    (void)frame_interp_.Initialize(d3d_device_, d3d_context_);
+    (void)frame_interp_.Initialize(d3d_device_, d3d_context_, is_warp_);
 #endif
     if (!EnsureTextFormats(dpi_scale)) {
         return false;
@@ -407,8 +414,51 @@ bool D3DRenderer::BuildCursorGeometry() {
 
 void D3DRenderer::SyncFramebuffer(RfbSession* session,
                                   uint64_t now_ms,
-                                  MagicTextOverlayEngine* magic_overlay) {
+                                  MagicTextOverlayEngine* magic_overlay,
+                                  FrameGenMode frame_gen_mode,
+                                  const Rect& active_crop) {
     if (!session || !d2d_rt_) return;
+
+    auto resolve_crop = [&](uint32_t w, uint32_t h, uint32_t* cx, uint32_t* cy, uint32_t* cw, uint32_t* ch) {
+        *cx = 0;
+        *cy = 0;
+        *cw = w;
+        *ch = h;
+        if (w > 0 && h > 0 &&
+            active_crop.w > 0 && active_crop.h > 0 &&
+            active_crop.x < w && active_crop.y < h) {
+            const uint32_t rw = std::min<uint32_t>(active_crop.w, w - active_crop.x);
+            const uint32_t rh = std::min<uint32_t>(active_crop.h, h - active_crop.y);
+            if (rw > 0 && rh > 0) {
+                *cx = active_crop.x;
+                *cy = active_crop.y;
+                *cw = rw;
+                *ch = rh;
+            }
+        }
+    };
+
+#if MAC_MIRROR_HAS_FRAME_INTERPOLATOR
+    if (frame_gen_mode == FrameGenMode::Off) {
+        if (frame_interp_.has_gpu_frame()) {
+            frame_interp_.ResetPacer();
+        }
+    } else if (frame_bitmap_ && !prev_fb_bgra_.empty() && fb_width_ > 0 && fb_height_ > 0) {
+        uint32_t cx = 0, cy = 0, cw = fb_width_, ch = fb_height_;
+        resolve_crop(fb_width_, fb_height_, &cx, &cy, &cw, &ch);
+        if (!frame_interp_.MatchesCrop(cx, cy, cw, ch)) {
+            frame_interp_.PushFramePair(d2d_rt_,
+                                        prev_fb_bgra_.data(),
+                                        fb_width_,
+                                        fb_height_,
+                                        fb_width_ * 4u,
+                                        {},
+                                        Rect{},
+                                        now_ms,
+                                        active_crop);
+        }
+    }
+#endif
 
     const uint64_t latest_gen = session->GetFrameGeneration();
     if (latest_gen == 0 || (latest_gen == uploaded_frame_gen_ && frame_bitmap_ != nullptr)) {
@@ -455,14 +505,23 @@ void D3DRenderer::SyncFramebuffer(RfbSession* session,
             uploaded_frame_gen_ = fb.generation;
             prev_fb_bgra_.assign(fb.pixels_bgra, fb.pixels_bgra + expected_bytes);
 #if MAC_MIRROR_HAS_FRAME_INTERPOLATOR
-            const Rect full_bounds{
-                0u,
-                0u,
-                static_cast<uint16_t>(std::min<uint32_t>(fb.width, UINT16_MAX)),
-                static_cast<uint16_t>(std::min<uint32_t>(fb.height, UINT16_MAX)),
-            };
-            frame_interp_.PushFramePair(
-                d2d_rt_, fb.pixels_bgra, fb.width, fb.height, fb.stride_bytes, {}, full_bounds, now_ms);
+            if (frame_gen_mode != FrameGenMode::Off) {
+                const Rect full_bounds{
+                    0u,
+                    0u,
+                    static_cast<uint16_t>(std::min<uint32_t>(fb.width, UINT16_MAX)),
+                    static_cast<uint16_t>(std::min<uint32_t>(fb.height, UINT16_MAX)),
+                };
+                frame_interp_.PushFramePair(d2d_rt_,
+                                            fb.pixels_bgra,
+                                            fb.width,
+                                            fb.height,
+                                            fb.stride_bytes,
+                                            {},
+                                            full_bounds,
+                                            now_ms,
+                                            active_crop);
+            }
 #endif
         }
         return;
@@ -512,15 +571,22 @@ void D3DRenderer::SyncFramebuffer(RfbSession* session,
     }
 
 #if MAC_MIRROR_HAS_FRAME_INTERPOLATOR
-    {
+    if (frame_gen_mode != FrameGenMode::Off) {
         const Rect interp_dirty_bounds{
             static_cast<uint16_t>(std::min<uint32_t>(dirty_bounds.x, UINT16_MAX)),
             static_cast<uint16_t>(std::min<uint32_t>(dirty_bounds.y, UINT16_MAX)),
             static_cast<uint16_t>(std::min<uint32_t>(dirty_bounds.w, UINT16_MAX)),
             static_cast<uint16_t>(std::min<uint32_t>(dirty_bounds.h, UINT16_MAX)),
         };
-        frame_interp_.PushFramePair(
-            d2d_rt_, fb.pixels_bgra, fb.width, fb.height, fb.stride_bytes, dirty_rects, interp_dirty_bounds, now_ms);
+        frame_interp_.PushFramePair(d2d_rt_,
+                                    fb.pixels_bgra,
+                                    fb.width,
+                                    fb.height,
+                                    fb.stride_bytes,
+                                    dirty_rects,
+                                    interp_dirty_bounds,
+                                    now_ms,
+                                    active_crop);
     }
 #endif
 #if MAC_MIRROR_HAS_PERIODIC_ANIM_LEARNER
@@ -538,8 +604,18 @@ void D3DRenderer::SyncFramebuffer(RfbSession* session,
     // Snapshot current GPU frame into prev_frame_bitmap_ before applying new dirty rects,
     // enabling zero-duplication dual-frame edge compositing during rigid 2D scroll glides.
     if (prev_frame_bitmap_ && frame_bitmap_) {
-        if (SUCCEEDED(prev_frame_bitmap_->CopyFromBitmap(nullptr, frame_bitmap_, nullptr))) {
-            has_prev_frame_bitmap_ = true;
+        uint32_t cx = 0, cy = 0, cw = fb.width, ch = fb.height;
+        resolve_crop(fb.width, fb.height, &cx, &cy, &cw, &ch);
+        if (cw < fb.width || ch < fb.height) {
+            const D2D1_POINT_2U dst_pt = D2D1::Point2U(cx, cy);
+            const D2D1_RECT_U src_rc = D2D1::RectU(cx, cy, cx + cw, cy + ch);
+            if (SUCCEEDED(prev_frame_bitmap_->CopyFromBitmap(&dst_pt, frame_bitmap_, &src_rc))) {
+                has_prev_frame_bitmap_ = true;
+            }
+        } else {
+            if (SUCCEEDED(prev_frame_bitmap_->CopyFromBitmap(nullptr, frame_bitmap_, nullptr))) {
+                has_prev_frame_bitmap_ = true;
+            }
         }
     }
 
@@ -580,7 +656,25 @@ bool D3DRenderer::RenderFrame(const RenderUiState& state, UiHitRegions* out_regi
     EnsureTextFormats(state.dpi_scale);
 
     UiHitRegions regions = {};
-    regions.remote_viewport = ComputeAspectViewport(width_, height_, fb_width_, fb_height_);
+    uint32_t crop_x = 0;
+    uint32_t crop_y = 0;
+    uint32_t crop_w = fb_width_;
+    uint32_t crop_h = fb_height_;
+    if (fb_width_ > 0 && fb_height_ > 0 &&
+        state.display_crop.w > 0 && state.display_crop.h > 0 &&
+        state.display_crop.x < fb_width_ && state.display_crop.y < fb_height_) {
+        crop_x = state.display_crop.x;
+        crop_y = state.display_crop.y;
+        crop_w = std::min<uint32_t>(state.display_crop.w, fb_width_ - crop_x);
+        crop_h = std::min<uint32_t>(state.display_crop.h, fb_height_ - crop_y);
+        if (crop_w == 0 || crop_h == 0) {
+            crop_x = 0;
+            crop_y = 0;
+            crop_w = fb_width_;
+            crop_h = fb_height_;
+        }
+    }
+    regions.remote_viewport = ComputeAspectViewport(width_, height_, crop_w, crop_h);
 
     const ScrollVisualState& sv = scroll_interp_.state();
     const bool rigid_scroll_active =
@@ -593,7 +687,8 @@ bool D3DRenderer::RenderFrame(const RenderUiState& state, UiHitRegions* out_regi
     // optical-flow / CNN warping so crisp typography never wobbles or smears.
     const bool bypass_frame_gen = rigid_scroll_active || (!state.show_modal && state.magic_overlay.active);
     ID2D1Bitmap* interp_bmp =
-        (!state.show_modal && !bypass_frame_gen && state.frame_gen_mode != FrameGenMode::Off)
+        (!state.show_modal && !bypass_frame_gen && state.frame_gen_mode != FrameGenMode::Off &&
+         frame_interp_.MatchesCrop(crop_x, crop_y, crop_w, crop_h))
             ? frame_interp_.SynthesizeBeforeD2D(d2d_rt_, state.frame_gen_mode, state.now_ms)
             : nullptr;
 #else
@@ -640,14 +735,18 @@ bool D3DRenderer::RenderFrame(const RenderUiState& state, UiHitRegions* out_regi
     // #0B0D12 deep obsidian background
     d2d_rt_->Clear(RgbaHex(0x0B0D12, 1.0f));
 
-    if (frame_bitmap_ && fb_width_ > 0 && fb_height_ > 0) {
+    if (frame_bitmap_ && fb_width_ > 0 && fb_height_ > 0 && crop_w > 0 && crop_h > 0) {
+        const float crop_xf = static_cast<float>(crop_x);
+        const float crop_yf = static_cast<float>(crop_y);
+        const float crop_wf = static_cast<float>(crop_w);
+        const float crop_hf = static_cast<float>(crop_h);
         const D2D1_RECT_F dst_rect = ToD2DRect(regions.remote_viewport);
         const D2D1_RECT_F src_rect =
-            D2D1::RectF(0.0f, 0.0f, static_cast<float>(fb_width_), static_cast<float>(fb_height_));
+            D2D1::RectF(crop_xf, crop_yf, crop_xf + crop_wf, crop_yf + crop_hf);
 
         auto draw_bmp = [&](ID2D1Bitmap* bmp, const D2D1_RECT_F& dst, const D2D1_RECT_F& src) {
             if (d2d_ctx_) {
-                const bool is_downscaling = (regions.remote_viewport.width() < static_cast<float>(fb_width_));
+                const bool is_downscaling = (regions.remote_viewport.width() < crop_wf);
                 const D2D1_INTERPOLATION_MODE interp = is_downscaling
                                                            ? D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR
                                                            : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC;
@@ -670,13 +769,13 @@ bool D3DRenderer::RenderFrame(const RenderUiState& state, UiHitRegions* out_regi
             //    + curr_frame (gliding/entering slab) inside the tightened moving viewport at 60/120Hz
             //    with 100% native-sharp pixels and ZERO edge duplication or wobble.
             if (rigid_scroll_active) {
-                const float sx = regions.remote_viewport.width() / static_cast<float>(fb_width_);
-                const float sy = regions.remote_viewport.height() / static_cast<float>(fb_height_);
+                const float sx = regions.remote_viewport.width() / crop_wf;
+                const float sy = regions.remote_viewport.height() / crop_hf;
                 const D2D1_RECT_F clip_dst = D2D1::RectF(
-                    regions.remote_viewport.left + static_cast<float>(sv.region.x) * sx,
-                    regions.remote_viewport.top + static_cast<float>(sv.region.y) * sy,
-                    regions.remote_viewport.left + static_cast<float>(sv.region.x + sv.region.w) * sx,
-                    regions.remote_viewport.top + static_cast<float>(sv.region.y + sv.region.h) * sy);
+                    regions.remote_viewport.left + (static_cast<float>(sv.region.x) - crop_xf) * sx,
+                    regions.remote_viewport.top + (static_cast<float>(sv.region.y) - crop_yf) * sy,
+                    regions.remote_viewport.left + (static_cast<float>(sv.region.x + sv.region.w) - crop_xf) * sx,
+                    regions.remote_viewport.top + (static_cast<float>(sv.region.y + sv.region.h) - crop_yf) * sy);
                 const D2D1_RECT_F region_src = D2D1::RectF(
                     static_cast<float>(sv.region.x),
                     static_cast<float>(sv.region.y),
@@ -686,6 +785,7 @@ bool D3DRenderer::RenderFrame(const RenderUiState& state, UiHitRegions* out_regi
                 const float dx_vp = sv.offset_x * sx;
                 const float dy_vp = sv.offset_y * sy;
 
+                d2d_rt_->PushAxisAlignedClip(dst_rect, D2D1_ANTIALIAS_MODE_ALIASED);
                 d2d_rt_->PushAxisAlignedClip(clip_dst, D2D1_ANTIALIAS_MODE_ALIASED);
 
                 // Layer A: Exiting edge from previous frame aligned seamlessly at (offset - last_d)
@@ -719,6 +819,7 @@ bool D3DRenderer::RenderFrame(const RenderUiState& state, UiHitRegions* out_regi
                 }
 
                 d2d_rt_->PopAxisAlignedClip();
+                d2d_rt_->PopAxisAlignedClip();
             }
         }
 
@@ -726,25 +827,33 @@ bool D3DRenderer::RenderFrame(const RenderUiState& state, UiHitRegions* out_regi
         if (has_loop_roi && loop_roi_bitmap_) {
             const uint32_t vis_w = std::min<uint32_t>(loop_roi.w, fb_width_ - loop_roi.x);
             const uint32_t vis_h = std::min<uint32_t>(loop_roi.h, fb_height_ - loop_roi.y);
-            const float sx = regions.remote_viewport.width() / static_cast<float>(fb_width_);
-            const float sy = regions.remote_viewport.height() / static_cast<float>(fb_height_);
+            const float sx = regions.remote_viewport.width() / crop_wf;
+            const float sy = regions.remote_viewport.height() / crop_hf;
             const D2D1_RECT_F roi_dst = D2D1::RectF(
-                regions.remote_viewport.left + static_cast<float>(loop_roi.x) * sx,
-                regions.remote_viewport.top + static_cast<float>(loop_roi.y) * sy,
-                regions.remote_viewport.left + static_cast<float>(loop_roi.x + vis_w) * sx,
-                regions.remote_viewport.top + static_cast<float>(loop_roi.y + vis_h) * sy);
+                regions.remote_viewport.left + (static_cast<float>(loop_roi.x) - crop_xf) * sx,
+                regions.remote_viewport.top + (static_cast<float>(loop_roi.y) - crop_yf) * sy,
+                regions.remote_viewport.left + (static_cast<float>(loop_roi.x + vis_w) - crop_xf) * sx,
+                regions.remote_viewport.top + (static_cast<float>(loop_roi.y + vis_h) - crop_yf) * sy);
             const D2D1_RECT_F roi_src = D2D1::RectF(
                 0.0f,
                 0.0f,
                 static_cast<float>(vis_w),
                 static_cast<float>(vis_h));
+            d2d_rt_->PushAxisAlignedClip(dst_rect, D2D1_ANTIALIAS_MODE_ALIASED);
             draw_bmp(loop_roi_bitmap_, roi_dst, roi_src);
+            d2d_rt_->PopAxisAlignedClip();
         }
 #endif
     }
 
-    if (!state.show_modal && state.magic_overlay.active && frame_bitmap_ && fb_width_ > 0 && fb_height_ > 0) {
-        DrawMagicTextOverlay(state, regions.remote_viewport);
+    if (!state.show_modal && state.magic_overlay.active && frame_bitmap_ && fb_width_ > 0 && fb_height_ > 0 &&
+        crop_w > 0 && crop_h > 0) {
+        DrawMagicTextOverlay(state,
+                             regions.remote_viewport,
+                             static_cast<float>(crop_x),
+                             static_cast<float>(crop_y),
+                             static_cast<float>(crop_w),
+                             static_cast<float>(crop_h));
     }
 
     if (state.show_modal) {
@@ -1093,9 +1202,9 @@ void D3DRenderer::DrawFloatingHud(const RenderUiState& state, UiHitRegions* regi
     const float cw = static_cast<float>(width_);
     const float base_s = std::clamp(state.dpi_scale, 0.75f, 4.0f);
     // Fit comfortably even if user shrinks windowed mode to 640px.
-    const float s = std::min(base_s, std::max(0.50f, (cw - 24.0f) / 990.0f));
+    const float s = std::min(base_s, std::max(0.50f, (cw - 24.0f) / 730.0f));
 
-    const float pill_w = 982.0f * s;
+    const float pill_w = 722.0f * s;
     const float pill_h = 42.0f * s;
     const float target_top = 12.0f * s;
     const float hidden_top = -pill_h - 8.0f * s;
@@ -1163,12 +1272,12 @@ void D3DRenderer::DrawFloatingHud(const RenderUiState& state, UiHitRegions* regi
     draw_divider(x);
     x += 12.0f * s;
 
-    // 2. [커서 1.0x━━●━━4.0x (1.8x)]
-    DrawTextLine(L"커서 1.0x",
+    // 2. [커서 ━━●━━ 1.8x]
+    DrawTextLine(L"커서",
                  fmt_hud_,
-                 RectF{x, pill.top, x + 58.0f * s, pill.bottom},
+                 RectF{x, pill.top, x + 30.0f * s, pill.bottom},
                  RgbaHex(0xAEB8CE, 1.0f));
-    x += 61.0f * s;
+    x += 34.0f * s;
 
     const float track_w = 94.0f * s;
     const float track_h = 4.0f * s;
@@ -1196,14 +1305,14 @@ void D3DRenderer::DrawFloatingHud(const RenderUiState& state, UiHitRegions* regi
     brush_->SetColor(RgbaHex(0xFFFFFF, 1.0f));
     d2d_rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumb_x, cy), thumb_r, thumb_r), brush_);
 
-    x += track_w + 6.0f * s;
+    x += track_w + 8.0f * s;
     char scale_txt[32] = {};
-    std::snprintf(scale_txt, sizeof(scale_txt), "4.0x (%.1fx)", static_cast<double>(ClampCursorScale(state.cursor_scale)));
+    std::snprintf(scale_txt, sizeof(scale_txt), "%.1fx", static_cast<double>(ClampCursorScale(state.cursor_scale)));
     DrawTextLine(Utf8ToWideLocal(scale_txt),
                  fmt_hud_bold_,
-                 RectF{x, pill.top, x + 78.0f * s, pill.bottom},
+                 RectF{x, pill.top, x + 38.0f * s, pill.bottom},
                  RgbaHex(0x88B8FF, 1.0f));
-    x += 82.0f * s;
+    x += 42.0f * s;
     draw_divider(x);
     x += 10.0f * s;
 
@@ -1231,80 +1340,10 @@ void D3DRenderer::DrawFloatingHud(const RenderUiState& state, UiHitRegions* regi
     draw_divider(x);
     x += 10.0f * s;
 
-    // 4. [FG:Off / FG:Flow / FG:Neural] Frame-Generation mode pill button
-    RectF fg_btn{x, cy - 14.0f * s, x + 82.0f * s, cy + 14.0f * s};
-    regions->hud_framegen_button = fg_btn;
-    const bool fg_hover = fg_btn.contains(state.mouse_x, state.mouse_y);
-    D2D1_COLOR_F fg_accent = RgbaHex(0x94A3B8, 1.0f);
-    D2D1_COLOR_F fg_fill = fg_hover ? RgbaHex(0x262F42, 1.0f) : RgbaHex(0x1B2130, 1.0f);
-    D2D1_COLOR_F fg_border = RgbaHex(0x334155, 1.0f);
-    IDWriteTextFormat* fg_fmt = fmt_hud_;
-    if (state.frame_gen_mode == FrameGenMode::OpticalFlow) {
-        fg_accent = RgbaHex(0x22D3EE, 1.0f);
-        fg_fill = fg_hover ? RgbaHex(0x163847, 1.0f) : RgbaHex(0x112A36, 1.0f);
-        fg_border = RgbaHex(0x22D3EE, 0.72f);
-        fg_fmt = fmt_hud_bold_;
-    } else if (state.frame_gen_mode == FrameGenMode::Neural) {
-        fg_accent = RgbaHex(0xF472B6, 1.0f);
-        fg_fill = fg_hover ? RgbaHex(0x3D1D38, 1.0f) : RgbaHex(0x2B1629, 1.0f);
-        fg_border = RgbaHex(0xF472B6, 0.78f);
-        fg_fmt = fmt_hud_bold_;
-    }
-    D2D1_ROUNDED_RECT fg_rr = D2D1::RoundedRect(ToD2DRect(fg_btn), 14.0f * s, 14.0f * s);
-    brush_->SetColor(fg_fill);
-    d2d_rt_->FillRoundedRectangle(fg_rr, brush_);
-    brush_->SetColor(fg_border);
-    d2d_rt_->DrawRoundedRectangle(fg_rr, brush_, 1.0f * s);
-    std::wstring fg_label = FrameGenModeHudLabel(state.frame_gen_mode);
-    if (state.frame_gen_mode != FrameGenMode::Off && IsPeriodicLoopLocked(state.now_ms)) {
-        fg_label.push_back(L'+');
-    }
-    DrawTextLine(fg_label,
-                 fg_fmt,
-                 fg_btn,
-                 fg_accent,
-                 DWRITE_TEXT_ALIGNMENT_CENTER);
-    x += 91.0f * s;
-    draw_divider(x);
-    x += 10.0f * s;
+    // FrameGen (auto-bypassed at high FPS) and Magic Typing run automatically in the background
+    // without cluttering the HUD; power users can still override them via hotkeys or CLI flags.
 
-    // 4b. [Magic+ / Magic / Magic:Off] Seamless local typing overlay toggle
-    RectF magic_btn{x, cy - 14.0f * s, x + 76.0f * s, cy + 14.0f * s};
-    regions->hud_magic_button = magic_btn;
-    const bool magic_hover = magic_btn.contains(state.mouse_x, state.mouse_y);
-    D2D1_ROUNDED_RECT magic_rr = D2D1::RoundedRect(ToD2DRect(magic_btn), 14.0f * s, 14.0f * s);
-    if (state.magic_typing_enabled) {
-        const D2D1_COLOR_F accent =
-            state.magic_helper_ax_trusted
-                ? RgbaHex(0x34D399, 1.0f)
-                : (state.magic_helper_connected ? RgbaHex(0x38BDF8, 1.0f) : RgbaHex(0x60A5FA, 1.0f));
-        const wchar_t* label =
-            state.magic_helper_ax_trusted ? L"Magic+" : (state.magic_helper_connected ? L"Magic~" : L"Magic");
-        brush_->SetColor(magic_hover ? RgbaHex(0x1D3633, 1.0f) : RgbaHex(0x162A28, 1.0f));
-        d2d_rt_->FillRoundedRectangle(magic_rr, brush_);
-        brush_->SetColor(D2D1::ColorF(accent.r, accent.g, accent.b, 0.75f));
-        d2d_rt_->DrawRoundedRectangle(magic_rr, brush_, 1.0f * s);
-        DrawTextLine(label,
-                     fmt_hud_bold_,
-                     magic_btn,
-                     accent,
-                     DWRITE_TEXT_ALIGNMENT_CENTER);
-    } else {
-        brush_->SetColor(magic_hover ? RgbaHex(0x293247, 1.0f) : RgbaHex(0x1D2332, 1.0f));
-        d2d_rt_->FillRoundedRectangle(magic_rr, brush_);
-        brush_->SetColor(RgbaHex(0x313B52, 1.0f));
-        d2d_rt_->DrawRoundedRectangle(magic_rr, brush_, 1.0f * s);
-        DrawTextLine(L"Magic:Off",
-                     fmt_hud_,
-                     magic_btn,
-                     RgbaHex(0x94A3B8, 1.0f),
-                     DWRITE_TEXT_ALIGNMENT_CENTER);
-    }
-    x += 86.0f * s;
-    draw_divider(x);
-    x += 10.0f * s;
-
-    // 5. [Ctrl↔⌘ / Ctrl=Ctrl] modifier swap toggle
+    // 4. [Ctrl↔⌘ / Ctrl=Ctrl] modifier swap toggle
     RectF km_btn{x, cy - 14.0f * s, x + 78.0f * s, cy + 14.0f * s};
     regions->hud_keymap_button = km_btn;
     const bool km_hover = km_btn.contains(state.mouse_x, state.mouse_y);
@@ -1405,26 +1444,31 @@ bool D3DRenderer::EnsureMagicTextFormat(float font_px, bool monospace) {
     return true;
 }
 
-void D3DRenderer::DrawMagicTextOverlay(const RenderUiState& state, const RectF& remote_viewport) {
+void D3DRenderer::DrawMagicTextOverlay(const RenderUiState& state,
+                                       const RectF& remote_viewport,
+                                       float crop_x,
+                                       float crop_y,
+                                       float crop_w,
+                                       float crop_h) {
     const MagicOverlayRenderState& mo = state.magic_overlay;
     if (!d2d_rt_ || !dwrite_factory_ || !brush_ || !mo.active || mo.opacity <= 0.01f) {
         return;
     }
-    if (fb_width_ == 0 || fb_height_ == 0 || remote_viewport.empty()) {
+    if (crop_w <= 0.0f || crop_h <= 0.0f || remote_viewport.empty()) {
         return;
     }
 
-    const float sx = remote_viewport.width() / static_cast<float>(fb_width_);
-    const float sy = remote_viewport.height() / static_cast<float>(fb_height_);
+    const float sx = remote_viewport.width() / crop_w;
+    const float sy = remote_viewport.height() / crop_h;
 
-    const float origin_x = remote_viewport.left + mo.caret_origin_x * sx;
-    const float line_top = remote_viewport.top + mo.line_top * sy;
+    const float origin_x = remote_viewport.left + (mo.caret_origin_x - crop_x) * sx;
+    const float line_top = remote_viewport.top + (mo.line_top - crop_y) * sy;
     const float line_h = std::max(10.0f, mo.line_height * sy);
     const float line_bot = line_top + line_h;
 
-    const float clip_left = std::max(remote_viewport.left, remote_viewport.left + mo.box_left * sx);
-    const float clip_right = std::min(remote_viewport.right, remote_viewport.left + mo.box_right * sx);
-    if (clip_right <= clip_left + 8.0f) {
+    const float clip_left = std::max(remote_viewport.left, remote_viewport.left + (mo.box_left - crop_x) * sx);
+    const float clip_right = std::min(remote_viewport.right, remote_viewport.left + (mo.box_right - crop_x) * sx);
+    if (clip_right <= clip_left + 8.0f || line_bot <= remote_viewport.top || line_top >= remote_viewport.bottom) {
         return;
     }
 

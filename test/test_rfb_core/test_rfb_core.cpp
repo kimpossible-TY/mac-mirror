@@ -1554,6 +1554,42 @@ void TestFrameGenModeCliPrefsAndInterpolator() {
         pacer.Reset();
         CHECK_TRUE(!pacer.IsAnimating(5015, FrameGenMode::Neural));
         CHECK_TRUE(!pacer.SampleAlpha(5015, FrameGenMode::Neural, &alpha));
+        CHECK_TRUE(!pacer.high_fps_bypass());
+
+        // 4a. High-FPS auto-bypass with hysteresis & idle-gap preservation
+        {
+            FrameGenPacer fast_pacer;
+            uint64_t t = 10000;
+            fast_pacer.OnNewFrame(t);
+            // Stream 60 FPS frames (~16ms apart) -> auto-bypasses within a few frames
+            for (int i = 0; i < 4; ++i) {
+                t += 16u;
+                fast_pacer.OnNewFrame(t);
+            }
+            CHECK_TRUE(fast_pacer.high_fps_bypass());
+            CHECK_TRUE(!fast_pacer.IsAnimating(t + 8u, FrameGenMode::Neural));
+            CHECK_TRUE(!fast_pacer.IsAnimating(t + 8u, FrameGenMode::OpticalFlow));
+            float bypass_alpha = 0.0f;
+            CHECK_TRUE(!fast_pacer.SampleAlpha(t + 8u, FrameGenMode::Neural, &bypass_alpha));
+            CHECK_TRUE(bypass_alpha == 1.0f);
+
+            // Long idle pause (> kIdleGapThresholdMs) must NOT break high-FPS bypass
+            t += 2000u;
+            fast_pacer.OnNewFrame(t);
+            CHECK_TRUE(fast_pacer.high_fps_bypass());
+            CHECK_TRUE(!fast_pacer.IsAnimating(t + 8u, FrameGenMode::Neural));
+
+            // Real network slowdown (~65ms / 15 FPS) exits bypass and re-engages Neural FG
+            for (int i = 0; i < 4; ++i) {
+                t += 65u;
+                fast_pacer.OnNewFrame(t);
+            }
+            CHECK_TRUE(!fast_pacer.high_fps_bypass());
+            float slow_alpha = 0.0f;
+            CHECK_TRUE(fast_pacer.IsAnimating(t + 16u, FrameGenMode::Neural));
+            CHECK_TRUE(fast_pacer.SampleAlpha(t + 16u, FrameGenMode::Neural, &slow_alpha));
+            CHECK_TRUE(slow_alpha > 0.0f && slow_alpha < 1.0f);
+        }
 
         // 4b. Tiny dirty-region FrameGen skip filter (skips cursor blink/clock/typing; keeps scrolling/windows)
         CHECK_TRUE(FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(0, 1600, 100, 100));
@@ -1564,6 +1600,7 @@ void TestFrameGenModeCliPrefsAndInterpolator() {
         CHECK_TRUE(FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(2560, 1600, 120, 32));  // clock tick
         CHECK_TRUE(FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(2560, 1600, 100, 40));  // single-line typing
         CHECK_TRUE(FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(2560, 1600, 150, 50));  // small badge (<2% & <192px)
+        CHECK_TRUE(FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(1920, 1080, 300, 28));  // wide thin hover strip (<1%)
         CHECK_TRUE(!FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(2560, 1600, 400, 300));  // scrolling editor
         CHECK_TRUE(!FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(2560, 1600, 800, 600));  // Stage Manager window
         CHECK_TRUE(!FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(2560, 1600, 2560, 1600));  // full frame
@@ -1583,6 +1620,65 @@ void TestFrameGenModeCliPrefsAndInterpolator() {
             true, 0.50f, 0.50f, FrameGenMode::OpticalFlow, FrameGenMode::Neural));
         CHECK_TRUE(!FrameGenPacer::ShouldReuseCachedSynthesis(
             false, 0.50f, 0.50f, FrameGenMode::Neural, FrameGenMode::Neural));
+
+        // 4d. Capped working grid resolution & hardware dirty-rect scissor calculation
+        const uint32_t kTestSizes[][2] = {
+            {1920u, 1080u},
+            {2940u, 1912u},
+            {6039u, 2556u},
+            {3840u, 2160u},
+            {1280u, 720u},
+            {640u, 480u},
+            {0u, 0u},
+        };
+        for (const auto& sz : kTestSizes) {
+            uint32_t ww = 0, wh = 0;
+            FrameGenPacer::ComputeWorkingGridSize(sz[0], sz[1], &ww, &wh);
+            CHECK_TRUE(ww >= 4u && wh >= 4u);
+            CHECK_TRUE((ww % 2u) == 0u && (wh % 2u) == 0u);
+            CHECK_TRUE(ww <= FrameGenPacer::kMaxWorkingGridDim);
+            CHECK_TRUE(wh <= FrameGenPacer::kMaxWorkingGridDim);
+            CHECK_TRUE(static_cast<uint64_t>(ww) * static_cast<uint64_t>(wh) <=
+                       static_cast<uint64_t>(FrameGenPacer::kMaxWorkingGridPixels) + 4096u);
+        }
+        {
+            uint32_t ww = 0, wh = 0;
+            FrameGenPacer::ComputeWorkingGridSize(1920u, 1080u, &ww, &wh);
+            CHECK_EQ(ww, 640u);
+            CHECK_EQ(wh, 360u);
+
+            uint32_t sl = 0, st = 0, sr = 0, sb = 0;
+            // Small partial dirty rect inside center of 1920x1080 -> scissored with halo
+            CHECK_TRUE(FrameGenPacer::ComputeDirtyGridScissor(
+                1920u, 1080u, ww, wh, 600u, 300u, 300u, 240u, 10u, &sl, &st, &sr, &sb));
+            CHECK_EQ(sl, 190u);
+            CHECK_EQ(st, 90u);
+            CHECK_EQ(sr, 310u);
+            CHECK_EQ(sb, 190u);
+
+            // Corner/edge clamping at (0, 0) and bottom-right
+            CHECK_TRUE(FrameGenPacer::ComputeDirtyGridScissor(
+                1920u, 1080u, ww, wh, 0u, 0u, 150u, 120u, 12u, &sl, &st, &sr, &sb));
+            CHECK_EQ(sl, 0u);
+            CHECK_EQ(st, 0u);
+            CHECK_EQ(sr, 62u);
+            CHECK_EQ(sb, 52u);
+
+            CHECK_TRUE(FrameGenPacer::ComputeDirtyGridScissor(
+                1920u, 1080u, ww, wh, 1800u, 990u, 120u, 90u, 12u, &sl, &st, &sr, &sb));
+            CHECK_EQ(sl, 588u);
+            CHECK_EQ(st, 318u);
+            CHECK_EQ(sr, 640u);
+            CHECK_EQ(sb, 360u);
+
+            // Large/full-screen dirty rect (>= 85% of grid) -> falls back to full grid (returns false)
+            CHECK_TRUE(!FrameGenPacer::ComputeDirtyGridScissor(
+                1920u, 1080u, ww, wh, 0u, 0u, 1920u, 1080u, 10u, &sl, &st, &sr, &sb));
+            CHECK_EQ(sl, 0u);
+            CHECK_EQ(st, 0u);
+            CHECK_EQ(sr, 640u);
+            CHECK_EQ(sb, 360u);
+        }
     }
 #endif
 
@@ -2294,47 +2390,102 @@ void TestMagicTypingOverlayAndKeyQueue() {
         CHECK_TRUE(engine.Tick(1830u, 0u, 710u, 60.0, 11u));  // completes dissolve handoff
         CHECK_TRUE(!engine.active());
 
-        // 4b. Untrusted helper (ax_trusted=false, editable=false, lang=ko) MUST NOT block fallback!
-        MagicTextOverlayEngine fallback_eng;
-        RemoteTextContext untrusted_ctx{};
-        CHECK_TRUE(ParseRemoteTextContextJson(
-            "{\"v\":1,\"ax_trusted\":false,\"editable\":false,\"secure\":false,\"lang\":\"ko\"}",
-            &untrusted_ctx));
-        CHECK_TRUE(untrusted_ctx.connected && !untrusted_ctx.ax_trusted && !untrusted_ctx.editable);
-        fallback_eng.UpdateHelperContext(untrusted_ctx, kW, kH, 2000u);
-        CHECK_TRUE(fallback_eng.language() == InputLanguage::Korean);
-        CHECK_TRUE(!fallback_eng.helper_ax_trusted());
+        // 4b. Untrusted / incomplete helper & disconnected I-beam NEVER activate blind fallback!
+        {
+            MagicTextOverlayEngine fallback_eng;
+            RemoteTextContext untrusted_ctx{};
+            CHECK_TRUE(ParseRemoteTextContextJson(
+                "{\"v\":1,\"ax_trusted\":false,\"editable\":false,\"secure\":false,\"lang\":\"ko\"}",
+                &untrusted_ctx));
+            CHECK_TRUE(untrusted_ctx.connected && !untrusted_ctx.ax_trusted && !untrusted_ctx.editable);
+            fallback_eng.UpdateHelperContext(untrusted_ctx, kW, kH, 2000u);
+            CHECK_TRUE(fallback_eng.language() == InputLanguage::Korean);
+            CHECK_TRUE(!fallback_eng.helper_ax_trusted());
 
-        // Self-calibrating First-Keystroke Caret Lock (no mouse click, no AX caret!):
-        // Key #1 arms probe -> server draws compact glyph dirty rect -> Key #2 activates 0ms overlay!
-        auto probe_dec = fallback_eng.OnPrintableChar('g', 2010u, fb_prev.data(), kW, kH, kStride);
-        CHECK_TRUE(!probe_dec.overlay_active);
-        std::vector<uint8_t> fb_after_key1 = fb_prev;
-        for (uint32_t y = 44; y < 58; ++y) {
-            for (uint32_t x = 80; x < 92; ++x) {
-                size_t off = static_cast<size_t>(y) * kStride + static_cast<size_t>(x) * 4u;
-                fb_after_key1[off + 0] = 0xF0u;
-                fb_after_key1[off + 1] = 0xF0u;
-                fb_after_key1[off + 2] = 0xF0u;
+            std::vector<uint8_t> fb_after_key1 = fb_prev;
+            for (uint32_t y = 44; y < 58; ++y) {
+                for (uint32_t x = 80; x < 92; ++x) {
+                    size_t off = static_cast<size_t>(y) * kStride + static_cast<size_t>(x) * 4u;
+                    fb_after_key1[off + 0] = 0xF0u;
+                    fb_after_key1[off + 1] = 0xF0u;
+                    fb_after_key1[off + 2] = 0xF0u;
+                }
             }
-        }
-        fallback_eng.ObserveFrameDiff(
-            fb_prev.data(), fb_after_key1.data(), kW, kH, kStride, 2080u, 20u, 78u, 42u, 20u, 20u);
-        auto locked_dec = fallback_eng.OnPrintableChar('k', 2100u, fb_after_key1.data(), kW, kH, kStride);
-        CHECK_TRUE(locked_dec.overlay_active && fallback_eng.active());
-        auto locked_rs = fallback_eng.BuildRenderState(2105u);
-        CHECK_TRUE(locked_rs.caret_origin_x >= 91.0f && locked_rs.caret_origin_x <= 95.0f);
 
-        // Advance carry-over after dissolve: next typing resumes at old_x + rendered_advance!
-        fallback_eng.ReportRenderedAdvance(36.0f);
-        fallback_eng.Tick(2120u, 0u, 10u, 40.0, 20u);
-        fallback_eng.Tick(2700u, 0u, 580u, 40.0, 21u);
-        fallback_eng.Tick(2810u, 0u, 690u, 40.0, 21u);
-        CHECK_TRUE(!fallback_eng.active());
-        auto resume_dec = fallback_eng.OnPrintableChar('s', 2900u, fb_after_key1.data(), kW, kH, kStride);
-        CHECK_TRUE(resume_dec.overlay_active && fallback_eng.active());
-        auto resume_rs = fallback_eng.BuildRenderState(2905u);
-        CHECK_TRUE(resume_rs.caret_origin_x >= locked_rs.caret_origin_x + 34.0f);
+            fallback_eng.OnRemoteLeftClick(90u, 50u, 2005u);
+            auto d_untrusted = fallback_eng.OnPrintableChar('g', 2010u, fb_prev.data(), kW, kH, kStride);
+            CHECK_TRUE(!d_untrusted.overlay_active && !fallback_eng.active());
+            fallback_eng.ObserveFrameDiff(
+                fb_prev.data(), fb_after_key1.data(), kW, kH, kStride, 2080u, 20u, 78u, 42u, 20u, 20u);
+            auto d_untrusted2 = fallback_eng.OnPrintableChar('k', 2100u, fb_after_key1.data(), kW, kH, kStride);
+            CHECK_TRUE(!d_untrusted2.overlay_active && !fallback_eng.active());
+
+            // Trusted editable helper missing lang_known or caret_valid must not activate
+            RemoteTextContext no_lang_ctx = edit_ctx;
+            no_lang_ctx.lang_known = false;
+            fallback_eng.UpdateHelperContext(no_lang_ctx, kW, kH, 2120u);
+            auto d_no_lang = fallback_eng.OnPrintableChar('g', 2130u, fb_prev.data(), kW, kH, kStride);
+            CHECK_TRUE(!d_no_lang.overlay_active && !fallback_eng.active());
+
+            RemoteTextContext no_caret_ctx = edit_ctx;
+            no_caret_ctx.caret_valid = false;
+            fallback_eng.UpdateHelperContext(no_caret_ctx, kW, kH, 2140u);
+            auto d_no_caret = fallback_eng.OnPrintableChar('g', 2150u, fb_prev.data(), kW, kH, kStride);
+            CHECK_TRUE(!d_no_caret.overlay_active && !fallback_eng.active());
+
+            // Disconnected helper with I-beam cursor click anchor must not activate
+            MagicTextOverlayEngine disc_eng;
+            CursorState ibeam{};
+            ibeam.has_server_cursor = true;
+            ibeam.width = 9;
+            ibeam.height = 19;
+            ibeam.hotspot_x = 4;
+            ibeam.hotspot_y = 9;
+            ibeam.pixels_bgra.assign(9u * 19u * 4u, 0u);
+            for (uint32_t y = 0; y < 19u; ++y) {
+                for (uint32_t x = 0; x < 9u; ++x) {
+                    const bool stem = (x == 4);
+                    const bool cap = (y == 0 || y == 18) && (x >= 2 && x <= 6);
+                    if (stem || cap) {
+                        size_t off = (static_cast<size_t>(y) * 9u + x) * 4u;
+                        ibeam.pixels_bgra[off + 3] = 255u;
+                    }
+                }
+            }
+            disc_eng.OnCursorUpdated(ibeam);
+            CHECK_TRUE(disc_eng.cursor_is_ibeam());
+            disc_eng.OnRemoteLeftClick(100u, 50u, 2200u);
+            auto d_disc = disc_eng.OnPrintableChar('a', 2210u, fb_prev.data(), kW, kH, kStride);
+            CHECK_TRUE(!d_disc.overlay_active && !disc_eng.active());
+        }
+
+        // 4c. Low-RTT auto-bypass with hysteresis (<=45ms enters, >=60ms exits)
+        {
+            MagicTextOverlayEngine rtt_eng;
+            rtt_eng.UpdateHelperContext(edit_ctx, kW, kH, 3000u);
+
+            // 0.0ms (no RTT sample yet) must not toggle bypass
+            rtt_eng.Tick(3010u, 0u, 0u, 0.0, 1u);
+            CHECK_TRUE(!rtt_eng.low_rtt_bypass());
+
+            // Low RTT (25ms, e.g. Seoul VM) enters bypass and skips overlay
+            rtt_eng.Tick(3020u, 0u, 0u, 25.0, 1u);
+            CHECK_TRUE(rtt_eng.low_rtt_bypass());
+            auto d_low = rtt_eng.OnPrintableChar('g', 3030u, fb_prev.data(), kW, kH, kStride);
+            CHECK_TRUE(!d_low.overlay_active && !rtt_eng.active());
+
+            // Deadband (52ms) stays in bypass
+            rtt_eng.Tick(3040u, 0u, 0u, 52.0, 2u);
+            CHECK_TRUE(rtt_eng.low_rtt_bypass());
+            auto d_mid = rtt_eng.OnPrintableChar('k', 3050u, fb_prev.data(), kW, kH, kStride);
+            CHECK_TRUE(!d_mid.overlay_active && !rtt_eng.active());
+
+            // High RTT (75ms) exits bypass and activates verified helper overlay
+            rtt_eng.Tick(3060u, 0u, 0u, 75.0, 3u);
+            CHECK_TRUE(!rtt_eng.low_rtt_bypass());
+            auto d_high = rtt_eng.OnPrintableChar('g', 3070u, fb_prev.data(), kW, kH, kStride);
+            CHECK_TRUE(d_high.overlay_active && rtt_eng.active());
+        }
     }
 
     // 5. CLI & ui-prefs.json round-trip for magic_typing & helper flags
@@ -2399,6 +2550,93 @@ void TestMagicTypingOverlayAndKeyQueue() {
 #endif
 }
 
+void TestMultiDisplayParsingAndCrop() {
+    // Mixed-DPI 3-display layout matching macOS screensharingd backing-pixel packing:
+    //   Left Retina Color LCD (-1470,0,1470x956 @ 2x -> 2940x1912 px)
+    //   Main FHD TFG32F16V    (0,0,1920x1080 @ 1x    -> 1920x1080 px)
+    //   Right Vertical iPad   (1920,0,1179x2556 @ 1x -> 1179x2556 px)
+    //   Total composite framebuffer: (2940 + 1920 + 1179) x 2556 = 6039 x 2556
+    const std::string json =
+        "{\"v\":1,\"ax_trusted\":true,\"editable\":false,\"secure\":false,\"multiline\":false,\"has_selection\":false,"
+        "\"role\":\"\",\"lang\":\"en\",\"screen_w\":1920.0,\"screen_h\":1080.0,"
+        "\"desktop_x\":-1470.0,\"desktop_y\":0.0,\"desktop_w\":4569.0,\"desktop_h\":2556.0,\"scale\":1.0,"
+        "\"displays\":["
+        "{\"id\":2,\"x\":0.0,\"y\":0.0,\"w\":1920.0,\"h\":1080.0,\"scale\":1.00,\"main\":true},"
+        "{\"id\":1,\"x\":-1470.0,\"y\":0.0,\"w\":1470.0,\"h\":956.0,\"scale\":2.00,\"main\":false},"
+        "{\"id\":3,\"x\":1920.0,\"y\":0.0,\"w\":1179.0,\"h\":2556.0,\"scale\":1.00,\"main\":false}"
+        "],"
+        "\"caret\":{\"x\":0.0,\"y\":0.0,\"w\":0.0,\"h\":0.0,\"valid\":false},"
+        "\"box\":{\"x\":0.0,\"y\":0.0,\"w\":0.0,\"h\":0.0,\"valid\":false},"
+        "\"font_size\":0.0,\"font_family\":\"\"}";
+
+    RemoteTextContext ctx{};
+    CHECK_TRUE(ParseRemoteTextContextJson(json, &ctx));
+    CHECK_EQ(ctx.displays.size(), static_cast<size_t>(3));
+    CHECK_TRUE(ctx.displays[0].is_main);
+    CHECK_TRUE(!ctx.displays[1].is_main);
+
+    Rect r0{}, r1{}, r2{};
+    CHECK_TRUE(ComputeDisplayFramebufferRect(ctx, 0, 6039, 2556, &r0));  // Main FHD in middle
+    CHECK_EQ(r0.x, static_cast<uint16_t>(2940));
+    CHECK_EQ(r0.y, static_cast<uint16_t>(0));
+    CHECK_EQ(r0.w, static_cast<uint16_t>(1920));
+    CHECK_EQ(r0.h, static_cast<uint16_t>(1080));
+
+    CHECK_TRUE(ComputeDisplayFramebufferRect(ctx, 1, 6039, 2556, &r1));  // Left Retina
+    CHECK_EQ(r1.x, static_cast<uint16_t>(0));
+    CHECK_EQ(r1.y, static_cast<uint16_t>(0));
+    CHECK_EQ(r1.w, static_cast<uint16_t>(2940));
+    CHECK_EQ(r1.h, static_cast<uint16_t>(1912));
+
+    CHECK_TRUE(ComputeDisplayFramebufferRect(ctx, 2, 6039, 2556, &r2));  // Right vertical
+    CHECK_EQ(r2.x, static_cast<uint16_t>(4860));
+    CHECK_EQ(r2.y, static_cast<uint16_t>(0));
+    CHECK_EQ(r2.w, static_cast<uint16_t>(1179));
+    CHECK_EQ(r2.h, static_cast<uint16_t>(2556));
+
+    // Mixed-DPI 2-display layout: Left Retina (2940x1912) + Right FHD Main (1920x1080) -> fb 4860x1912
+    const std::string mixed2_json =
+        "{\"v\":1,\"screen_w\":1920.0,\"screen_h\":1080.0,"
+        "\"displays\":["
+        "{\"id\":2,\"x\":0.0,\"y\":0.0,\"w\":1920.0,\"h\":1080.0,\"scale\":1.00,\"main\":true},"
+        "{\"id\":1,\"x\":-1470.0,\"y\":0.0,\"w\":1470.0,\"h\":956.0,\"scale\":2.00,\"main\":false}"
+        "]}";
+    RemoteTextContext mixed2_ctx{};
+    CHECK_TRUE(ParseRemoteTextContextJson(mixed2_json, &mixed2_ctx));
+    CHECK_EQ(mixed2_ctx.displays.size(), static_cast<size_t>(2));
+
+    Rect main_fb{}, left_fb{};
+    CHECK_TRUE(ComputeDisplayFramebufferRect(mixed2_ctx, 0, 4860, 1912, &main_fb));
+    CHECK_EQ(main_fb.x, static_cast<uint16_t>(2940));
+    CHECK_EQ(main_fb.y, static_cast<uint16_t>(0));
+    CHECK_EQ(main_fb.w, static_cast<uint16_t>(1920));
+    CHECK_EQ(main_fb.h, static_cast<uint16_t>(1080));
+
+    CHECK_TRUE(ComputeDisplayFramebufferRect(mixed2_ctx, 1, 4860, 1912, &left_fb));
+    CHECK_EQ(left_fb.x, static_cast<uint16_t>(0));
+    CHECK_EQ(left_fb.y, static_cast<uint16_t>(0));
+    CHECK_EQ(left_fb.w, static_cast<uint16_t>(2940));
+    CHECK_EQ(left_fb.h, static_cast<uint16_t>(1912));
+
+    // Out-of-bounds index returns false
+    Rect bad{};
+    CHECK_TRUE(!ComputeDisplayFramebufferRect(mixed2_ctx, 5, 4860, 1912, &bad));
+
+    // Verify RfbSession SetUpdateRegion / GetUpdateRegion round-trip
+    auto session = RfbSession::Create();
+    CHECK_TRUE(session != nullptr);
+    session->SetUpdateRegion(r0);
+    Rect got = session->GetUpdateRegion();
+    CHECK_EQ(got.x, r0.x);
+    CHECK_EQ(got.y, r0.y);
+    CHECK_EQ(got.w, r0.w);
+    CHECK_EQ(got.h, r0.h);
+    session->SetUpdateRegion(Rect{});
+    Rect cleared = session->GetUpdateRegion();
+    CHECK_EQ(cleared.w, static_cast<uint16_t>(0));
+    CHECK_EQ(cleared.h, static_cast<uint16_t>(0));
+}
+
 }  // namespace
 
 int main() {
@@ -2430,6 +2668,9 @@ int main() {
 
     std::cout << "[test_rfb_core] Running Magic Text Overlay, 2-Bulsik & Ordered Key Queue tests...\n";
     TestMagicTypingOverlayAndKeyQueue();
+
+    std::cout << "[test_rfb_core] Running Multi-Display JSON parsing & Framebuffer Crop tests...\n";
+    TestMultiDisplayParsingAndCrop();
 
 #ifndef _WIN32
     std::cout << "[test_rfb_core] Running end-to-end RFB 003.889 + SOCKS5 session test...\n";

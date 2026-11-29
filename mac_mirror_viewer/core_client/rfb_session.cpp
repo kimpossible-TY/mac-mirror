@@ -321,6 +321,21 @@ public:
         adaptive_.RequestFullRefresh();
     }
 
+    void SetUpdateRegion(Rect region) override {
+        std::lock_guard<std::mutex> lock(ctrl_mutex_);
+        if (update_region_.x == region.x && update_region_.y == region.y &&
+            update_region_.w == region.w && update_region_.h == region.h) {
+            return;
+        }
+        update_region_ = region;
+        adaptive_.RequestFullRefresh();
+    }
+
+    Rect GetUpdateRegion() const noexcept override {
+        std::lock_guard<std::mutex> lock(ctrl_mutex_);
+        return update_region_;
+    }
+
     SessionStats GetStats() const noexcept override {
         SessionStats stats{};
         stats.state = GetState();
@@ -787,9 +802,12 @@ private:
         constexpr auto kActiveStallWatchdog = std::chrono::milliseconds(1500);
         constexpr auto kIdleRearmWatchdog = std::chrono::milliseconds(4000);
 
-        if (!SendWireFramebufferUpdateRequest(false, 0, 0, cur_w, cur_h, &err)) {
-            ReportError("Failed sending initial FramebufferUpdateRequest: " + err, false);
-            return;
+        {
+            const Rect req = EffectiveRequestRect(cur_w, cur_h);
+            if (!SendWireFramebufferUpdateRequest(false, req.x, req.y, req.w, req.h, &err)) {
+                ReportError("Failed sending initial FramebufferUpdateRequest: " + err, false);
+                return;
+            }
         }
         fbur_in_flight = true;
         auto last_fbur_sent_time = AdaptiveQualityController::Clock::now();
@@ -853,7 +871,8 @@ private:
                 }
 
                 bool incremental = !decision.request_full_refresh;
-                if (!SendWireFramebufferUpdateRequest(incremental, 0, 0, cur_w, cur_h, &err)) {
+                const Rect req = EffectiveRequestRect(cur_w, cur_h);
+                if (!SendWireFramebufferUpdateRequest(incremental, req.x, req.y, req.w, req.h, &err)) {
                     ReportError("Connection lost sending FramebufferUpdateRequest: " + err, false);
                     return;
                 }
@@ -885,7 +904,8 @@ private:
                     // On repeated stalls with active user input, request a full refresh to force recovery.
                     const bool force_full =
                         had_input_since_fbu && (watchdog_nudges >= 1u) && !decision.format_changed;
-                    if (!SendWireFramebufferUpdateRequest(!force_full, 0, 0, cur_w, cur_h, &err)) {
+                    const Rect req = EffectiveRequestRect(cur_w, cur_h);
+                    if (!SendWireFramebufferUpdateRequest(!force_full, req.x, req.y, req.w, req.h, &err)) {
                         ReportError("Connection lost during stall recovery refresh: " + err, false);
                         return;
                     }
@@ -936,7 +956,8 @@ private:
                             AdaptiveQualityController::Clock::now(), current_bpp);
                     }
                     if (!pipe_decision.format_changed && !pipe_decision.request_full_refresh) {
-                        if (!SendWireFramebufferUpdateRequest(true, 0, 0, cur_w, cur_h, &err)) {
+                        const Rect req = EffectiveRequestRect(cur_w, cur_h);
+                        if (!SendWireFramebufferUpdateRequest(true, req.x, req.y, req.w, req.h, &err)) {
                             ReportError("Connection lost pipelining FramebufferUpdateRequest: " + err, false);
                             return;
                         }
@@ -1162,6 +1183,29 @@ private:
 
     mutable std::mutex ctrl_mutex_;
     AdaptiveQualityController adaptive_;
+    Rect update_region_{};
+
+    Rect EffectiveRequestRect(uint16_t cur_w, uint16_t cur_h) const noexcept {
+        Rect region{};
+        {
+            std::lock_guard<std::mutex> lock(ctrl_mutex_);
+            region = update_region_;
+        }
+        if (cur_w == 0 || cur_h == 0) {
+            return Rect{0, 0, cur_w, cur_h};
+        }
+        if (region.w == 0 || region.h == 0 || region.x >= cur_w || region.y >= cur_h) {
+            return Rect{0, 0, cur_w, cur_h};
+        }
+        const uint16_t max_w = static_cast<uint16_t>(cur_w - region.x);
+        const uint16_t max_h = static_cast<uint16_t>(cur_h - region.y);
+        const uint16_t rw = std::min<uint16_t>(region.w, max_w);
+        const uint16_t rh = std::min<uint16_t>(region.h, max_h);
+        if (rw == 0 || rh == 0) {
+            return Rect{0, 0, cur_w, cur_h};
+        }
+        return Rect{region.x, region.y, rw, rh};
+    }
 
     void MarkInputActivity() noexcept {
         const auto ms = static_cast<uint64_t>(

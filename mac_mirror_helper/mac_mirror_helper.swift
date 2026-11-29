@@ -21,6 +21,16 @@ struct RectPayload: Equatable {
     var valid: Bool = false
 }
 
+struct DisplayPayload: Equatable {
+    var id: UInt32 = 0
+    var x: Double = 0
+    var y: Double = 0
+    var w: Double = 0
+    var h: Double = 0
+    var scale: Double = 1.0
+    var isMain: Bool = false
+}
+
 struct TextContextSnapshot: Equatable {
     var axTrusted: Bool = false
     var editable: Bool = false
@@ -31,7 +41,12 @@ struct TextContextSnapshot: Equatable {
     var lang: String = "en"
     var screenW: Double = 0
     var screenH: Double = 0
+    var desktopX: Double = 0
+    var desktopY: Double = 0
+    var desktopW: Double = 0
+    var desktopH: Double = 0
     var scale: Double = 1.0
+    var displays: [DisplayPayload] = []
     var caret: RectPayload = RectPayload()
     var box: RectPayload = RectPayload()
     var fontSize: Double = 0
@@ -62,6 +77,21 @@ struct TextContextSnapshot: Equatable {
             return String(format: "%.1f", v)
         }
 
+        var displaysJson = "["
+        for (idx, d) in displays.enumerated() {
+            if idx > 0 { displaysJson += "," }
+            displaysJson += "{"
+                + "\"id\":\(d.id),"
+                + "\"x\":\(fmt(d.x)),"
+                + "\"y\":\(fmt(d.y)),"
+                + "\"w\":\(fmt(d.w)),"
+                + "\"h\":\(fmt(d.h)),"
+                + "\"scale\":\(String(format: "%.2f", d.scale)),"
+                + "\"main\":\(d.isMain ? "true" : "false")"
+                + "}"
+        }
+        displaysJson += "]"
+
         return "{"
             + "\"v\":1,"
             + "\"ax_trusted\":\(axTrusted ? "true" : "false"),"
@@ -73,7 +103,12 @@ struct TextContextSnapshot: Equatable {
             + "\"lang\":\"\(esc(lang))\","
             + "\"screen_w\":\(fmt(screenW)),"
             + "\"screen_h\":\(fmt(screenH)),"
+            + "\"desktop_x\":\(fmt(desktopX)),"
+            + "\"desktop_y\":\(fmt(desktopY)),"
+            + "\"desktop_w\":\(fmt(desktopW)),"
+            + "\"desktop_h\":\(fmt(desktopH)),"
             + "\"scale\":\(String(format: "%.2f", scale)),"
+            + "\"displays\":\(displaysJson),"
             + "\"caret\":{\"x\":\(fmt(caret.x)),\"y\":\(fmt(caret.y)),\"w\":\(fmt(caret.w)),\"h\":\(fmt(caret.h)),\"valid\":\(caret.valid ? "true" : "false")},"
             + "\"box\":{\"x\":\(fmt(box.x)),\"y\":\(fmt(box.y)),\"w\":\(fmt(box.w)),\"h\":\(fmt(box.h)),\"valid\":\(box.valid ? "true" : "false")},"
             + "\"font_size\":\(fmt(fontSize)),"
@@ -92,19 +127,94 @@ final class AccessibilityInspector {
         "AXSearchField",
     ]
 
+    private func queryActiveDisplays() -> ([DisplayPayload], Double, Double, Double, Double) {
+        let mainDisplay = CGMainDisplayID()
+        var scaleById: [CGDirectDisplayID: Double] = [:]
+        for screen in NSScreen.screens {
+            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                scaleById[CGDirectDisplayID(num.uint32Value)] = Double(screen.backingScaleFactor)
+            }
+        }
+
+        var displayIds = [CGDirectDisplayID](repeating: 0, count: 16)
+        var displayCount: UInt32 = 0
+        var result: [DisplayPayload] = []
+
+        if CGGetOnlineDisplayList(UInt32(displayIds.count), &displayIds, &displayCount) == .success,
+           displayCount > 0 {
+            for i in 0..<Int(displayCount) {
+                let did = displayIds[i]
+                // Skip mirrored slave displays so only distinct display regions are listed
+                if CGDisplayMirrorsDisplay(did) != kCGNullDirectDisplay {
+                    continue
+                }
+                let b = CGDisplayBounds(did)
+                if b.width < 1.0 || b.height < 1.0 {
+                    continue
+                }
+                var payload = DisplayPayload()
+                payload.id = UInt32(did)
+                payload.x = Double(b.origin.x)
+                payload.y = Double(b.origin.y)
+                payload.w = Double(b.size.width)
+                payload.h = Double(b.size.height)
+                payload.scale = scaleById[did] ?? 1.0
+                payload.isMain = (did == mainDisplay)
+                result.append(payload)
+            }
+        }
+
+        if result.isEmpty {
+            let b = CGDisplayBounds(mainDisplay)
+            var payload = DisplayPayload()
+            payload.id = UInt32(mainDisplay)
+            payload.x = Double(b.origin.x)
+            payload.y = Double(b.origin.y)
+            payload.w = max(1.0, Double(b.size.width))
+            payload.h = max(1.0, Double(b.size.height))
+            payload.scale = scaleById[mainDisplay] ?? Double(NSScreen.screens.first?.backingScaleFactor ?? 1.0)
+            payload.isMain = true
+            result.append(payload)
+        }
+
+        // Put Main Display first (#1), then remaining displays sorted left-to-right, top-to-bottom.
+        result.sort { a, b in
+            if a.isMain != b.isMain { return a.isMain }
+            if abs(a.x - b.x) > 1.0 { return a.x < b.x }
+            if abs(a.y - b.y) > 1.0 { return a.y < b.y }
+            return a.id < b.id
+        }
+
+        var minX = result[0].x
+        var minY = result[0].y
+        var maxX = result[0].x + result[0].w
+        var maxY = result[0].y + result[0].h
+        for d in result.dropFirst() {
+            minX = min(minX, d.x)
+            minY = min(minY, d.y)
+            maxX = max(maxX, d.x + d.w)
+            maxY = max(maxY, d.y + d.h)
+        }
+        return (result, minX, minY, max(1.0, maxX - minX), max(1.0, maxY - minY))
+    }
+
     func captureSnapshot() -> TextContextSnapshot {
         var snap = TextContextSnapshot()
 
-        // Main display logical bounds (matches AX coordinate space, top-left origin)
+        // Main display + full multi-monitor composite desktop bounds (global CoreGraphics logical points)
         let mainDisplay = CGMainDisplayID()
         let displayBounds = CGDisplayBounds(mainDisplay)
         snap.screenW = Double(displayBounds.width)
         snap.screenH = Double(displayBounds.height)
-        if let mainScreen = NSScreen.screens.first {
-            snap.scale = Double(mainScreen.backingScaleFactor)
-        } else {
-            snap.scale = 1.0
-        }
+
+        let (displays, deskX, deskY, deskW, deskH) = queryActiveDisplays()
+        snap.displays = displays
+        snap.desktopX = deskX
+        snap.desktopY = deskY
+        snap.desktopW = deskW
+        snap.desktopH = deskH
+        snap.scale = displays.first(where: { $0.isMain })?.scale
+            ?? Double(NSScreen.screens.first?.backingScaleFactor ?? 1.0)
 
         // Active macOS input source ("ko" vs "en") works even without Accessibility trust
         snap.lang = queryInputLanguage()

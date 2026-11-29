@@ -52,6 +52,8 @@ private:
     void SetCursorScaleFromSliderX(float client_x);
     void CycleQualityMode();
     void CycleFrameGenMode();
+    void SyncRemoteDisplays(const RemoteTextContext& helper_snap, uint32_t fb_w, uint32_t fb_h);
+    void RecomputeActiveDisplayCrop(uint32_t fb_w, uint32_t fb_h);
     void ToggleMagicTyping();
     void ToggleSwapCtrlCmd();
     void PersistUiPrefs();
@@ -103,6 +105,12 @@ private:
     TextHelperClient helper_client_;
     MagicTextOverlayEngine magic_overlay_;
     bool last_helper_connected_ = false;
+
+    // Main-display crop state (populated by mac-mirror-helper when Mac has multiple displays)
+    RemoteTextContext last_display_ctx_{};
+    Rect active_display_crop_{};
+    uint32_t last_crop_fb_w_ = 0;
+    uint32_t last_crop_fb_h_ = 0;
 
     // Cross-thread session status / error synchronization
     std::mutex event_mutex_;

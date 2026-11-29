@@ -17,7 +17,7 @@ if(NOT WIN32 AND NOT CMAKE_TOOLCHAIN_FILE)
     endif()
 endif()
 
-project(mac_mirror_viewer VERSION 1.0.0 LANGUAGES C CXX)
+project(mac_mirror_viewer VERSION 1.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

@@ -274,6 +274,12 @@ public:
     virtual QualityMode GetQualityMode() const noexcept = 0;
     virtual void RequestFullRefresh() = 0;
 
+    // Restricts FramebufferUpdateRequest (FBUR) to a sub-rectangle of the framebuffer
+    // (e.g., a single display in a multi-monitor setup). Pass empty Rect (w == 0 || h == 0)
+    // to request the full framebuffer. Triggers an immediate non-incremental refresh on change.
+    virtual void SetUpdateRegion(Rect region) { (void)region; }
+    virtual Rect GetUpdateRegion() const noexcept { return Rect{}; }
+
     // Thread-safe snapshot of live FPS, RTT (ms), and session metrics for the HUD.
     virtual SessionStats GetStats() const noexcept = 0;
 };

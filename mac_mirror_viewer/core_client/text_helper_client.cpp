@@ -114,6 +114,37 @@ bool ExtractObjectRange(const std::string& json, const char* key, size_t* out_be
     return false;
 }
 
+bool ExtractArrayRange(const std::string& json, const char* key, size_t* out_begin, size_t* out_end) {
+    const size_t pos = FindKeyValueStart(json, key);
+    if (pos == std::string::npos || pos >= json.size() || json[pos] != '[') return false;
+    int depth = 0;
+    bool in_str = false;
+    for (size_t i = pos; i < json.size(); ++i) {
+        const char c = json[i];
+        if (in_str) {
+            if (c == '\\' && i + 1 < json.size()) {
+                ++i;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+        } else if (c == '[') {
+            ++depth;
+        } else if (c == ']') {
+            --depth;
+            if (depth == 0) {
+                *out_begin = pos;
+                *out_end = i + 1;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 bool ParseRemoteTextContextJson(const std::string& json_line, RemoteTextContext* out_ctx) {
@@ -141,9 +172,76 @@ bool ParseRemoteTextContextJson(const std::string& json_line, RemoteTextContext*
 
     (void)ExtractFloat(json_line, "screen_w", &parsed.screen_w);
     (void)ExtractFloat(json_line, "screen_h", &parsed.screen_h);
+    (void)ExtractFloat(json_line, "desktop_x", &parsed.desktop_x);
+    (void)ExtractFloat(json_line, "desktop_y", &parsed.desktop_y);
+    (void)ExtractFloat(json_line, "desktop_w", &parsed.desktop_w);
+    (void)ExtractFloat(json_line, "desktop_h", &parsed.desktop_h);
     (void)ExtractFloat(json_line, "scale", &parsed.scale);
     if (parsed.scale < 0.5f || parsed.scale > 4.0f) {
         parsed.scale = 1.0f;
+    }
+
+    size_t d_beg = 0, d_end = 0;
+    if (ExtractArrayRange(json_line, "displays", &d_beg, &d_end)) {
+        bool in_str = false;
+        int depth = 0;
+        size_t obj_start = std::string::npos;
+        for (size_t i = d_beg + 1; i + 1 < d_end; ++i) {
+            const char c = json_line[i];
+            if (in_str) {
+                if (c == '\\' && i + 1 < d_end) {
+                    ++i;
+                } else if (c == '"') {
+                    in_str = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                in_str = true;
+            } else if (c == '{') {
+                if (depth == 0) obj_start = i;
+                ++depth;
+            } else if (c == '}') {
+                --depth;
+                if (depth == 0 && obj_start != std::string::npos) {
+                    const size_t obj_end = i + 1;
+                    RemoteDisplayInfo d{};
+                    float id_f = 0.0f;
+                    if (ExtractFloat(json_line, "id", &id_f, obj_start, obj_end) && id_f >= 0.0f) {
+                        d.id = static_cast<uint32_t>(std::llround(id_f));
+                    }
+                    (void)ExtractFloat(json_line, "x", &d.x, obj_start, obj_end);
+                    (void)ExtractFloat(json_line, "y", &d.y, obj_start, obj_end);
+                    (void)ExtractFloat(json_line, "w", &d.w, obj_start, obj_end);
+                    (void)ExtractFloat(json_line, "h", &d.h, obj_start, obj_end);
+                    (void)ExtractFloat(json_line, "scale", &d.scale, obj_start, obj_end);
+                    if (d.scale < 0.5f || d.scale > 4.0f) d.scale = 1.0f;
+                    (void)ExtractBool(json_line, "main", &d.is_main, obj_start, obj_end);
+                    if (d.w >= 1.0f && d.h >= 1.0f && parsed.displays.size() < 16u) {
+                        parsed.displays.push_back(d);
+                    }
+                    obj_start = std::string::npos;
+                }
+            }
+        }
+    }
+
+    // Derive desktop bounds from displays if omitted
+    if ((parsed.desktop_w < 1.0f || parsed.desktop_h < 1.0f) && !parsed.displays.empty()) {
+        float min_x = parsed.displays[0].x;
+        float min_y = parsed.displays[0].y;
+        float max_x = parsed.displays[0].x + parsed.displays[0].w;
+        float max_y = parsed.displays[0].y + parsed.displays[0].h;
+        for (size_t i = 1; i < parsed.displays.size(); ++i) {
+            min_x = std::min(min_x, parsed.displays[i].x);
+            min_y = std::min(min_y, parsed.displays[i].y);
+            max_x = std::max(max_x, parsed.displays[i].x + parsed.displays[i].w);
+            max_y = std::max(max_y, parsed.displays[i].y + parsed.displays[i].h);
+        }
+        parsed.desktop_x = min_x;
+        parsed.desktop_y = min_y;
+        parsed.desktop_w = std::max(1.0f, max_x - min_x);
+        parsed.desktop_h = std::max(1.0f, max_y - min_y);
     }
 
     (void)ExtractFloat(json_line, "font_size", &parsed.font_size);
@@ -169,6 +267,125 @@ bool ParseRemoteTextContextJson(const std::string& json_line, RemoteTextContext*
 
     *out_ctx = std::move(parsed);
     return true;
+}
+
+bool ComputeDisplayFramebufferRect(const RemoteTextContext& ctx,
+                                   size_t display_index,
+                                   uint32_t fb_w,
+                                   uint32_t fb_h,
+                                   Rect* out_rect) noexcept {
+    if (!out_rect || fb_w == 0 || fb_h == 0 || display_index >= ctx.displays.size()) {
+        return false;
+    }
+
+    const size_t n = ctx.displays.size();
+    std::vector<double> pw(n, 0.0);
+    std::vector<double> ph(n, 0.0);
+    std::vector<double> px(n, 0.0);
+    std::vector<double> py(n, 0.0);
+
+    double min_lx = ctx.displays[0].x;
+    double min_ly = ctx.displays[0].y;
+    for (size_t i = 0; i < n; ++i) {
+        const RemoteDisplayInfo& d = ctx.displays[i];
+        if (d.w < 1.0f || d.h < 1.0f) {
+            return false;
+        }
+        const double sc = (d.scale >= 0.5f && d.scale <= 4.0f) ? static_cast<double>(d.scale) : 1.0;
+        pw[i] = std::max(1.0, std::round(static_cast<double>(d.w) * sc));
+        ph[i] = std::max(1.0, std::round(static_cast<double>(d.h) * sc));
+        min_lx = std::min(min_lx, static_cast<double>(d.x));
+        min_ly = std::min(min_ly, static_cast<double>(d.y));
+    }
+
+    // macOS screensharingd packs each display at its backing pixel resolution (w * scale, h * scale)
+    // in topological left-to-right / top-to-bottom order.
+    std::vector<size_t> order_x(n);
+    std::vector<size_t> order_y(n);
+    for (size_t i = 0; i < n; ++i) {
+        order_x[i] = i;
+        order_y[i] = i;
+    }
+    std::sort(order_x.begin(), order_x.end(), [&](size_t a, size_t b) {
+        if (std::fabs(ctx.displays[a].x - ctx.displays[b].x) > 0.5f) {
+            return ctx.displays[a].x < ctx.displays[b].x;
+        }
+        return ctx.displays[a].y < ctx.displays[b].y;
+    });
+    std::sort(order_y.begin(), order_y.end(), [&](size_t a, size_t b) {
+        if (std::fabs(ctx.displays[a].y - ctx.displays[b].y) > 0.5f) {
+            return ctx.displays[a].y < ctx.displays[b].y;
+        }
+        return ctx.displays[a].x < ctx.displays[b].x;
+    });
+
+    for (size_t idx = 0; idx < n; ++idx) {
+        const size_t i = order_x[idx];
+        const RemoteDisplayInfo& di = ctx.displays[i];
+        bool has_left = false;
+        double best_x = 0.0;
+        for (size_t prev = 0; prev < idx; ++prev) {
+            const size_t j = order_x[prev];
+            const RemoteDisplayInfo& dj = ctx.displays[j];
+            if (static_cast<double>(dj.x) + static_cast<double>(dj.w) <= static_cast<double>(di.x) + 1.0) {
+                has_left = true;
+                best_x = std::max(best_x, px[j] + pw[j]);
+            }
+        }
+        if (has_left) {
+            px[i] = best_x;
+        } else if (static_cast<double>(di.x) > min_lx + 0.5) {
+            const double sc = (di.scale >= 0.5f && di.scale <= 4.0f) ? static_cast<double>(di.scale) : 1.0;
+            px[i] = std::round((static_cast<double>(di.x) - min_lx) * sc);
+        }
+    }
+
+    for (size_t idx = 0; idx < n; ++idx) {
+        const size_t i = order_y[idx];
+        const RemoteDisplayInfo& di = ctx.displays[i];
+        bool has_above = false;
+        double best_y = 0.0;
+        for (size_t prev = 0; prev < idx; ++prev) {
+            const size_t j = order_y[prev];
+            const RemoteDisplayInfo& dj = ctx.displays[j];
+            if (static_cast<double>(dj.y) + static_cast<double>(dj.h) <= static_cast<double>(di.y) + 1.0) {
+                has_above = true;
+                best_y = std::max(best_y, py[j] + ph[j]);
+            }
+        }
+        if (has_above) {
+            py[i] = best_y;
+        } else if (static_cast<double>(di.y) > min_ly + 0.5) {
+            const double sc = (di.scale >= 0.5f && di.scale <= 4.0f) ? static_cast<double>(di.scale) : 1.0;
+            py[i] = std::round((static_cast<double>(di.y) - min_ly) * sc);
+        }
+    }
+
+    double total_pw = 1.0;
+    double total_ph = 1.0;
+    for (size_t i = 0; i < n; ++i) {
+        total_pw = std::max(total_pw, px[i] + pw[i]);
+        total_ph = std::max(total_ph, py[i] + ph[i]);
+    }
+
+    const double sx = static_cast<double>(fb_w) / total_pw;
+    const double sy = static_cast<double>(fb_h) / total_ph;
+
+    const long long x0_raw = std::llround(px[display_index] * sx);
+    const long long y0_raw = std::llround(py[display_index] * sy);
+    const long long x1_raw = std::llround((px[display_index] + pw[display_index]) * sx);
+    const long long y1_raw = std::llround((py[display_index] + ph[display_index]) * sy);
+
+    const uint32_t x0 = static_cast<uint32_t>(std::clamp<long long>(x0_raw, 0, static_cast<long long>(fb_w) - 1));
+    const uint32_t y0 = static_cast<uint32_t>(std::clamp<long long>(y0_raw, 0, static_cast<long long>(fb_h) - 1));
+    const uint32_t x1 = static_cast<uint32_t>(std::clamp<long long>(x1_raw, static_cast<long long>(x0) + 1, static_cast<long long>(fb_w)));
+    const uint32_t y1 = static_cast<uint32_t>(std::clamp<long long>(y1_raw, static_cast<long long>(y0) + 1, static_cast<long long>(fb_h)));
+
+    out_rect->x = static_cast<uint16_t>(x0);
+    out_rect->y = static_cast<uint16_t>(y0);
+    out_rect->w = static_cast<uint16_t>(x1 - x0);
+    out_rect->h = static_cast<uint16_t>(y1 - y0);
+    return (out_rect->w > 0 && out_rect->h > 0);
 }
 
 TextHelperClient::~TextHelperClient() {
@@ -282,7 +499,7 @@ void TextHelperClient::WorkerMain(std::string host, uint16_t port, std::string s
                     line_buf.clear();
                 }
             } else if (ch != '\r') {
-                if (line_buf.size() < 4096u) {
+                if (line_buf.size() < 8192u) {
                     line_buf.push_back(ch);
                 } else {
                     line_buf.clear();

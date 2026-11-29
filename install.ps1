@@ -12,7 +12,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$MacMirrorReleaseTag = "v1.0.0"
+$MacMirrorReleaseTag = "v1.1.0"
 $MacMirrorViewerUrl = "https://github.com/kimpossible-TY/mac-mirror/releases/download/$MacMirrorReleaseTag/mac-mirror-viewer.exe"
 $MacMirrorTunnelUrl = "https://raw.githubusercontent.com/kimpossible-TY/mac-mirror/main/mac_vnc_tunnel.py"
 $TigerVncViewerUrl = "https://sourceforge.net/projects/tigervnc/files/stable/1.16.2/vncviewer64-1.16.2.exe/download"

@@ -36,6 +36,102 @@ namespace mac_mirror {
 // FrameGenPacer (cross-platform pure C++17)
 // ============================================================================
 
+void FrameGenPacer::ComputeWorkingGridSize(uint32_t full_w,
+                                           uint32_t full_h,
+                                           uint32_t* out_work_w,
+                                           uint32_t* out_work_h) noexcept {
+    if (full_w == 0u || full_h == 0u) {
+        if (out_work_w) *out_work_w = 4u;
+        if (out_work_h) *out_work_h = 4u;
+        return;
+    }
+
+    uint32_t w = std::max<uint32_t>(4u, (full_w + 1u) / 2u);
+    uint32_t h = std::max<uint32_t>(4u, (full_h + 1u) / 2u);
+    const uint64_t area = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+    if (area > kMaxWorkingGridPixels || w > kMaxWorkingGridDim || h > kMaxWorkingGridDim) {
+        double scale = 1.0;
+        if (area > kMaxWorkingGridPixels) {
+            scale = std::min(scale, std::sqrt(static_cast<double>(kMaxWorkingGridPixels) /
+                                              static_cast<double>(area)));
+        }
+        const uint32_t max_dim = std::max(w, h);
+        if (max_dim > kMaxWorkingGridDim) {
+            scale = std::min(scale, static_cast<double>(kMaxWorkingGridDim) / static_cast<double>(max_dim));
+        }
+        auto round_even = [](double val) -> uint32_t {
+            const uint32_t even_val = static_cast<uint32_t>(std::llround(val * 0.5)) * 2u;
+            return std::clamp<uint32_t>(even_val, 4u, kMaxWorkingGridDim);
+        };
+        w = round_even(static_cast<double>(w) * scale);
+        h = round_even(static_cast<double>(h) * scale);
+    }
+
+    if (out_work_w) *out_work_w = w;
+    if (out_work_h) *out_work_h = h;
+}
+
+bool FrameGenPacer::ComputeDirtyGridScissor(uint32_t full_w,
+                                            uint32_t full_h,
+                                            uint32_t grid_w,
+                                            uint32_t grid_h,
+                                            uint32_t dirty_x,
+                                            uint32_t dirty_y,
+                                            uint32_t dirty_w,
+                                            uint32_t dirty_h,
+                                            uint32_t halo_px,
+                                            uint32_t* out_left,
+                                            uint32_t* out_top,
+                                            uint32_t* out_right,
+                                            uint32_t* out_bottom) noexcept {
+    auto set_full = [&]() {
+        if (out_left) *out_left = 0u;
+        if (out_top) *out_top = 0u;
+        if (out_right) *out_right = grid_w;
+        if (out_bottom) *out_bottom = grid_h;
+        return false;
+    };
+
+    if (full_w == 0u || full_h == 0u || grid_w == 0u || grid_h == 0u ||
+        dirty_w == 0u || dirty_h == 0u || dirty_x >= full_w || dirty_y >= full_h) {
+        return set_full();
+    }
+
+    const uint64_t dx0 = dirty_x;
+    const uint64_t dy0 = dirty_y;
+    const uint64_t dx1 = std::min<uint64_t>(full_w, static_cast<uint64_t>(dirty_x) + dirty_w);
+    const uint64_t dy1 = std::min<uint64_t>(full_h, static_cast<uint64_t>(dirty_y) + dirty_h);
+    if (dx1 <= dx0 || dy1 <= dy0) {
+        return set_full();
+    }
+
+    const uint64_t gx0 = (dx0 * grid_w) / full_w;
+    const uint64_t gy0 = (dy0 * grid_h) / full_h;
+    const uint64_t gx1 = (dx1 * grid_w + full_w - 1u) / full_w;
+    const uint64_t gy1 = (dy1 * grid_h + full_h - 1u) / full_h;
+
+    const uint32_t left = (gx0 > halo_px) ? static_cast<uint32_t>(gx0 - halo_px) : 0u;
+    const uint32_t top = (gy0 > halo_px) ? static_cast<uint32_t>(gy0 - halo_px) : 0u;
+    const uint32_t right = static_cast<uint32_t>(std::min<uint64_t>(grid_w, gx1 + halo_px));
+    const uint32_t bottom = static_cast<uint32_t>(std::min<uint64_t>(grid_h, gy1 + halo_px));
+
+    if (right <= left || bottom <= top) {
+        return set_full();
+    }
+
+    const uint64_t total_area = static_cast<uint64_t>(grid_w) * static_cast<uint64_t>(grid_h);
+    const uint64_t scissor_area = static_cast<uint64_t>(right - left) * static_cast<uint64_t>(bottom - top);
+    if (scissor_area >= (total_area * 85u) / 100u) {
+        return set_full();
+    }
+
+    if (out_left) *out_left = left;
+    if (out_top) *out_top = top;
+    if (out_right) *out_right = right;
+    if (out_bottom) *out_bottom = bottom;
+    return true;
+}
+
 bool FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(uint32_t fb_w,
                                                      uint32_t fb_h,
                                                      uint32_t dirty_w,
@@ -46,6 +142,9 @@ bool FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(uint32_t fb_w,
     const uint64_t fb_area = static_cast<uint64_t>(fb_w) * static_cast<uint64_t>(fb_h);
     const uint64_t dirty_area = static_cast<uint64_t>(dirty_w) * static_cast<uint64_t>(dirty_h);
     if (dirty_area < 64u * 64u) {
+        return true;
+    }
+    if (dirty_area * 100u < fb_area) {
         return true;
     }
     return (dirty_area * 100u < fb_area * 2u) && dirty_w < 192u && dirty_h < 192u;
@@ -63,16 +162,24 @@ void FrameGenPacer::Reset() noexcept {
     last_frame_ms_ = 0;
     interval_ms_ = static_cast<double>(kDefaultIntervalMs);
     frame_count_ = 0;
+    high_fps_bypass_ = false;
 }
 
 void FrameGenPacer::OnNewFrame(uint64_t now_ms) noexcept {
     if (frame_count_ > 0 && now_ms > last_frame_ms_) {
         const uint64_t raw_dt = now_ms - last_frame_ms_;
-        const double clamped_dt =
-            static_cast<double>(std::clamp<uint64_t>(raw_dt, kMinIntervalMs, kMaxIntervalMs));
-        interval_ms_ = std::clamp(interval_ms_ * 0.65 + clamped_dt * 0.35,
-                                  static_cast<double>(kMinIntervalMs),
-                                  static_cast<double>(kMaxIntervalMs));
+        if (raw_dt <= kIdleGapThresholdMs) {
+            const double clamped_dt =
+                static_cast<double>(std::clamp<uint64_t>(raw_dt, kMinIntervalMs, kMaxIntervalMs));
+            interval_ms_ = std::clamp(interval_ms_ * 0.65 + clamped_dt * 0.35,
+                                      static_cast<double>(kMinIntervalMs),
+                                      static_cast<double>(kMaxIntervalMs));
+            if (!high_fps_bypass_ && interval_ms_ <= kHighFpsBypassEnterMs) {
+                high_fps_bypass_ = true;
+            } else if (high_fps_bypass_ && interval_ms_ >= kHighFpsBypassExitMs) {
+                high_fps_bypass_ = false;
+            }
+        }
     }
     last_frame_ms_ = now_ms;
     if (frame_count_ < UINT32_MAX) {
@@ -81,7 +188,7 @@ void FrameGenPacer::OnNewFrame(uint64_t now_ms) noexcept {
 }
 
 bool FrameGenPacer::SampleAlpha(uint64_t now_ms, FrameGenMode mode, float* out_alpha) const noexcept {
-    if (mode == FrameGenMode::Off || frame_count_ == 0 || interval_ms_ <= 0.0) {
+    if (mode == FrameGenMode::Off || frame_count_ == 0 || interval_ms_ <= 0.0 || high_fps_bypass_) {
         if (out_alpha) {
             *out_alpha = 1.0f;
         }
@@ -305,6 +412,7 @@ public:
         ctx_->OMGetDepthStencilState(&dss_, &stencil_ref_);
         ctx_->RSGetState(&rs_);
         ctx_->RSGetViewports(&num_vps_, vps_);
+        ctx_->RSGetScissorRects(&num_scissors_, scissors_);
         ctx_->IAGetInputLayout(&input_layout_);
         ctx_->IAGetPrimitiveTopology(&topology_);
         ctx_->VSGetShader(&vs_, nullptr, nullptr);
@@ -331,6 +439,9 @@ public:
         ctx_->RSSetState(rs_);
         if (num_vps_ > 0) {
             ctx_->RSSetViewports(num_vps_, vps_);
+        }
+        if (num_scissors_ > 0) {
+            ctx_->RSSetScissorRects(num_scissors_, scissors_);
         }
         ctx_->OMSetBlendState(blend_, blend_factor_, sample_mask_);
         ctx_->OMSetDepthStencilState(dss_, stencil_ref_);
@@ -367,6 +478,8 @@ private:
     ID3D11RasterizerState* rs_ = nullptr;
     UINT num_vps_ = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     D3D11_VIEWPORT vps_[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+    UINT num_scissors_ = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    D3D11_RECT scissors_[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
     ID3D11InputLayout* input_layout_ = nullptr;
     D3D11_PRIMITIVE_TOPOLOGY topology_ = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
     ID3D11VertexShader* vs_ = nullptr;
@@ -417,9 +530,13 @@ struct VSOut {
 };
 
 float SampleBox2x2Luma(float2 center_uv) {
-    // At half-res pixel centers, a single bilinear sample on full-res computes the exact 2x2 box average.
-    float3 avg_rgb = t_src.SampleLevel(s_linear, center_uv, 0.0).rgb;
-    return dot(avg_rgb, float3(0.2126, 0.7152, 0.0722));
+    // 4-tap subcell box average across the working-grid pixel footprint keeps >2x downsampling alias-free.
+    float2 q = g_inv_full_half.zw * 0.25;
+    float3 rgb = t_src.SampleLevel(s_linear, center_uv + float2(-q.x, -q.y), 0.0).rgb;
+    rgb += t_src.SampleLevel(s_linear, center_uv + float2( q.x, -q.y), 0.0).rgb;
+    rgb += t_src.SampleLevel(s_linear, center_uv + float2(-q.x,  q.y), 0.0).rgb;
+    rgb += t_src.SampleLevel(s_linear, center_uv + float2( q.x,  q.y), 0.0).rgb;
+    return dot(rgb * 0.25, float3(0.2126, 0.7152, 0.0722));
 }
 
 float4 main(VSOut pin) : SV_Target0 {
@@ -982,6 +1099,13 @@ struct Conv4MRT {
     float4 h3 : SV_Target3;
 };
 
+bool IsActiveAt(float2 p_uv) {
+    float i0 = t_feat0.SampleLevel(s_point, p_uv, 0.0).x;
+    float i1 = t_feat1.SampleLevel(s_point, p_uv, 0.0).x;
+    float2 v_c = t_flow_coarse.SampleLevel(s_point, p_uv, 0.0).xy;
+    return abs(i1 - i0) >= 0.008 || dot(v_c, v_c) >= 0.0625;
+}
+
 void GatherChannels8(float2 h_uv, out float4 ch0_3, out float4 ch4_7) {
     float2 h = g_inv_full_half.zw;
     float alpha = g_params.x;
@@ -994,8 +1118,12 @@ void GatherChannels8(float2 h_uv, out float4 ch0_3, out float4 ch4_7) {
     float i0 = f0.x;
     float i1 = f1.x;
     float2 v_c = fc.xy;
-    float w0 = t_feat0.SampleLevel(s_linear, h_uv - alpha * v_c * h, 0.0).x;
-    float w1 = t_feat1.SampleLevel(s_linear, h_uv + (1.0 - alpha) * v_c * h, 0.0).x;
+    float w0 = i0;
+    float w1 = i1;
+    if (dot(v_c, v_c) > 1e-6) {
+        w0 = t_feat0.SampleLevel(s_linear, h_uv - alpha * v_c * h, 0.0).x;
+        w1 = t_feat1.SampleLevel(s_linear, h_uv + (1.0 - alpha) * v_c * h, 0.0).x;
+    }
     float warped_diff = clamp(w1 - w0, -1.0, 1.0);
     float grad_mag = saturate(f0.w);
     float vx_norm = clamp(v_c.x * flow_norm_inv, -1.0, 1.0);
@@ -1009,6 +1137,29 @@ void GatherChannels8(float2 h_uv, out float4 ch0_3, out float4 ch4_7) {
 Conv4MRT main(VSOut pin) {
     float2 uv = pin.uv;
     float2 h = g_inv_full_half.zw;
+
+    bool active = IsActiveAt(uv);
+    if (!active) {
+        [loop]
+        for (int dy = -2; dy <= 2 && !active; ++dy) {
+            [loop]
+            for (int dx = -2; dx <= 2; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                if (IsActiveAt(uv + float2((float)dx * h.x, (float)dy * h.y))) {
+                    active = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!active) {
+        Conv4MRT zero_out;
+        zero_out.h0 = float4(0.0, 0.0, 0.0, 0.0);
+        zero_out.h1 = float4(0.0, 0.0, 0.0, 0.0);
+        zero_out.h2 = float4(0.0, 0.0, 0.0, 0.0);
+        zero_out.h3 = float4(0.0, 0.0, 0.0, 0.0);
+        return zero_out;
+    }
 
     float4 h0 = g_b[0];
     float4 h1 = g_b[1];
@@ -1072,10 +1223,13 @@ cbuffer Conv2Weights : register(b1) {
     float4 g_b[4];
 };
 
-Texture2D<float4> t_h0 : register(t0);
-Texture2D<float4> t_h1 : register(t1);
-Texture2D<float4> t_h2 : register(t2);
-Texture2D<float4> t_h3 : register(t3);
+Texture2D<float4> t_h0          : register(t0);
+Texture2D<float4> t_h1          : register(t1);
+Texture2D<float4> t_h2          : register(t2);
+Texture2D<float4> t_h3          : register(t3);
+Texture2D<float4> t_flow_coarse : register(t4);
+Texture2D<float4> t_feat0       : register(t5);
+Texture2D<float4> t_feat1       : register(t6);
 SamplerState s_point : register(s1);
 
 struct VSOut {
@@ -1090,9 +1244,39 @@ struct Conv4MRT {
     float4 h3 : SV_Target3;
 };
 
+bool IsActiveAt(float2 p_uv) {
+    float i0 = t_feat0.SampleLevel(s_point, p_uv, 0.0).x;
+    float i1 = t_feat1.SampleLevel(s_point, p_uv, 0.0).x;
+    float2 v_c = t_flow_coarse.SampleLevel(s_point, p_uv, 0.0).xy;
+    return abs(i1 - i0) >= 0.008 || dot(v_c, v_c) >= 0.0625;
+}
+
 Conv4MRT main(VSOut pin) {
     float2 uv = pin.uv;
     float2 h = g_inv_full_half.zw;
+
+    bool active = IsActiveAt(uv);
+    if (!active) {
+        [loop]
+        for (int dy = -1; dy <= 1 && !active; ++dy) {
+            [loop]
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                if (IsActiveAt(uv + float2((float)dx * h.x, (float)dy * h.y))) {
+                    active = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!active) {
+        Conv4MRT zero_out;
+        zero_out.h0 = float4(0.0, 0.0, 0.0, 0.0);
+        zero_out.h1 = float4(0.0, 0.0, 0.0, 0.0);
+        zero_out.h2 = float4(0.0, 0.0, 0.0, 0.0);
+        zero_out.h3 = float4(0.0, 0.0, 0.0, 0.0);
+        return zero_out;
+    }
 
     float4 o0 = g_b[0];
     float4 o1 = g_b[1];
@@ -1384,12 +1568,13 @@ D3DFrameInterpolator::~D3DFrameInterpolator() {
     Shutdown();
 }
 
-bool D3DFrameInterpolator::Initialize(ID3D11Device* device, ID3D11DeviceContext* context) {
+bool D3DFrameInterpolator::Initialize(ID3D11Device* device, ID3D11DeviceContext* context, bool is_warp) {
     Shutdown();
     if (!device || !context) {
         return false;
     }
 
+    is_warp_ = is_warp;
     device_ = device;
     device_->AddRef();
     context_ = context;
@@ -1406,6 +1591,7 @@ bool D3DFrameInterpolator::Initialize(ID3D11Device* device, ID3D11DeviceContext*
 
 void D3DFrameInterpolator::Shutdown() {
     available_ = false;
+    is_warp_ = false;
     has_gpu_frame_ = false;
     has_frame_pair_ = false;
     pyr_prev_valid_ = false;
@@ -1415,11 +1601,19 @@ void D3DFrameInterpolator::Shutdown() {
     cached_out_valid_ = false;
     cached_out_alpha_ = -1.0f;
     cached_out_mode_ = FrameGenMode::Off;
+    crop_x_ = 0;
+    crop_y_ = 0;
+    dirty_local_x_ = 0;
+    dirty_local_y_ = 0;
+    dirty_local_w_ = 0;
+    dirty_local_h_ = 0;
+    gpu_query_in_flight_ = false;
     pacer_.Reset();
 
     ReleaseRenderTargetInterop();
     ReleaseFrameResources();
 
+    SafeRelease(gpu_done_query_);
     SafeRelease(cb_conv3_);
     SafeRelease(cb_conv2_);
     SafeRelease(cb_conv1_);
@@ -1539,6 +1733,7 @@ bool D3DFrameInterpolator::CreatePipelineStatesAndWeights() {
     rd.FillMode = D3D11_FILL_SOLID;
     rd.CullMode = D3D11_CULL_NONE;
     rd.DepthClipEnable = TRUE;
+    rd.ScissorEnable = TRUE;
     if (FAILED(device_->CreateRasterizerState(&rd, &rasterizer_state_)) || !rasterizer_state_) {
         return false;
     }
@@ -1594,6 +1789,13 @@ bool D3DFrameInterpolator::CreatePipelineStatesAndWeights() {
         !CreateImmutableConstantBuffer(device_, packed_c2, &cb_conv2_) ||
         !CreateImmutableConstantBuffer(device_, packed_c3, &cb_conv3_)) {
         return false;
+    }
+
+    D3D11_QUERY_DESC qd = {};
+    qd.Query = D3D11_QUERY_EVENT;
+    qd.MiscFlags = 0;
+    if (FAILED(device_->CreateQuery(&qd, &gpu_done_query_))) {
+        gpu_done_query_ = nullptr;
     }
 
     return true;
@@ -1666,8 +1868,9 @@ bool D3DFrameInterpolator::EnsureFrameResources(uint32_t width, uint32_t height)
     ReleaseRenderTargetInterop();
     ReleaseFrameResources();
 
-    const uint32_t half_w = std::max<uint32_t>(4u, (width + 1u) / 2u);
-    const uint32_t half_h = std::max<uint32_t>(4u, (height + 1u) / 2u);
+    uint32_t half_w = 4u;
+    uint32_t half_h = 4u;
+    FrameGenPacer::ComputeWorkingGridSize(width, height, &half_w, &half_h);
     const uint32_t qtr_w = std::max<uint32_t>(4u, (half_w + 1u) / 2u);
     const uint32_t qtr_h = std::max<uint32_t>(4u, (half_h + 1u) / 2u);
     const uint32_t eig_w = std::max<uint32_t>(4u, (qtr_w + 1u) / 2u);
@@ -1796,20 +1999,48 @@ bool D3DFrameInterpolator::PushFramePair(ID2D1RenderTarget* d2d_rt,
                                          uint32_t stride_bytes,
                                          const std::vector<Rect>& dirty_rects,
                                          const Rect& dirty_bounds,
-                                         uint64_t now_ms) {
+                                         uint64_t now_ms,
+                                         const Rect& active_crop) {
     if (!available_ || !device_ || !context_ || !curr_bgra ||
         width < 16u || height < 16u || stride_bytes < width * 4u) {
         return false;
     }
 
-    if (!EnsureFrameResources(width, height)) {
-        ResetPacer();
+    uint32_t cx = 0;
+    uint32_t cy = 0;
+    uint32_t cw = width;
+    uint32_t ch = height;
+    if (active_crop.w > 0u && active_crop.h > 0u &&
+        active_crop.x < width && active_crop.y < height) {
+        const uint32_t clamped_w = std::min<uint32_t>(active_crop.w, width - active_crop.x);
+        const uint32_t clamped_h = std::min<uint32_t>(active_crop.h, height - active_crop.y);
+        if (clamped_w >= 16u && clamped_h >= 16u) {
+            cx = active_crop.x;
+            cy = active_crop.y;
+            cw = clamped_w;
+            ch = clamped_h;
+        }
+    }
+    if (cw < 16u || ch < 16u) {
         return false;
     }
 
-    // First frame after creation or dimension change: seed GPU ping-pong pair cleanly.
+    if (has_gpu_frame_ && (cx != crop_x_ || cy != crop_y_ || cw != tex_width_ || ch != tex_height_)) {
+        ResetPacer();
+    }
+
+    if (!EnsureFrameResources(cw, ch)) {
+        ResetPacer();
+        return false;
+    }
+    crop_x_ = cx;
+    crop_y_ = cy;
+
+    // First frame after creation, crop change, or dimension change: seed GPU ping-pong pair cleanly.
     if (!has_gpu_frame_) {
-        context_->UpdateSubresource(curr_tex_, 0, nullptr, curr_bgra, stride_bytes, 0);
+        const uint8_t* crop_ptr =
+            curr_bgra + static_cast<size_t>(cy) * stride_bytes + static_cast<size_t>(cx) * 4u;
+        context_->UpdateSubresource(curr_tex_, 0, nullptr, crop_ptr, stride_bytes, 0);
         context_->CopyResource(prev_tex_, curr_tex_);
         if (d2d_rt) {
             EnsureSharedBitmap(d2d_rt);
@@ -1821,74 +2052,83 @@ bool D3DFrameInterpolator::PushFramePair(ID2D1RenderTarget* d2d_rt,
         flow_ready_ = false;
         neural_ready_ = false;
         cached_out_valid_ = false;
+        dirty_local_x_ = 0u;
+        dirty_local_y_ = 0u;
+        dirty_local_w_ = cw;
+        dirty_local_h_ = ch;
         return true;
     }
 
+    std::vector<Rect> local_rects;
     uint64_t dirty_area_sum = 0;
-    bool has_valid_dirty_rect = false;
-    for (const Rect& r : dirty_rects) {
-        if (r.w == 0u || r.h == 0u || r.x >= width || r.y >= height) {
-            continue;
+    uint32_t min_lx = cw;
+    uint32_t min_ly = ch;
+    uint32_t max_lx = 0;
+    uint32_t max_ly = 0;
+
+    auto add_intersected_rect = [&](uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh) {
+        if (rw == 0u || rh == 0u) return;
+        const uint64_t r_right = static_cast<uint64_t>(rx) + rw;
+        const uint64_t r_bottom = static_cast<uint64_t>(ry) + rh;
+        const uint32_t ix0 = std::max<uint32_t>(rx, cx);
+        const uint32_t iy0 = std::max<uint32_t>(ry, cy);
+        const uint32_t ix1 = static_cast<uint32_t>(std::min<uint64_t>(r_right, static_cast<uint64_t>(cx) + cw));
+        const uint32_t iy1 = static_cast<uint32_t>(std::min<uint64_t>(r_bottom, static_cast<uint64_t>(cy) + ch));
+        if (ix1 <= ix0 || iy1 <= iy0) return;
+        const uint32_t lx = ix0 - cx;
+        const uint32_t ly = iy0 - cy;
+        const uint32_t lw = ix1 - ix0;
+        const uint32_t lh = iy1 - iy0;
+        Rect lr{};
+        lr.x = static_cast<uint16_t>(lx);
+        lr.y = static_cast<uint16_t>(ly);
+        lr.w = static_cast<uint16_t>(lw);
+        lr.h = static_cast<uint16_t>(lh);
+        local_rects.push_back(lr);
+        dirty_area_sum += static_cast<uint64_t>(lw) * static_cast<uint64_t>(lh);
+        min_lx = std::min(min_lx, lx);
+        min_ly = std::min(min_ly, ly);
+        max_lx = std::max(max_lx, lx + lw);
+        max_ly = std::max(max_ly, ly + lh);
+    };
+
+    if (!dirty_rects.empty()) {
+        local_rects.reserve(dirty_rects.size());
+        for (const Rect& r : dirty_rects) {
+            add_intersected_rect(r.x, r.y, r.w, r.h);
         }
-        const uint32_t right = std::min<uint32_t>(width, static_cast<uint32_t>(r.x) + r.w);
-        const uint32_t bottom = std::min<uint32_t>(height, static_cast<uint32_t>(r.y) + r.h);
-        if (right <= r.x || bottom <= r.y) {
-            continue;
-        }
-        has_valid_dirty_rect = true;
-        dirty_area_sum += static_cast<uint64_t>(right - r.x) * static_cast<uint64_t>(bottom - r.y);
+    } else {
+        add_intersected_rect(dirty_bounds.x, dirty_bounds.y, dirty_bounds.w, dirty_bounds.h);
     }
 
-    auto upload_dirty_rects = [&](ID3D11Texture2D* dst_tex) {
-        for (const Rect& r : dirty_rects) {
-            if (r.w == 0u || r.h == 0u || r.x >= width || r.y >= height) {
-                continue;
-            }
-            const uint32_t right = std::min<uint32_t>(width, static_cast<uint32_t>(r.x) + r.w);
-            const uint32_t bottom = std::min<uint32_t>(height, static_cast<uint32_t>(r.y) + r.h);
-            if (right <= r.x || bottom <= r.y) {
-                continue;
-            }
+    if (max_lx <= min_lx || max_ly <= min_ly) {
+        return true;
+    }
+
+    const uint32_t local_bw = max_lx - min_lx;
+    const uint32_t local_bh = max_ly - min_ly;
+
+    auto upload_local_rects = [&](ID3D11Texture2D* dst_tex) {
+        for (const Rect& lr : local_rects) {
             D3D11_BOX box = {};
-            box.left = r.x;
-            box.top = r.y;
+            box.left = lr.x;
+            box.top = lr.y;
             box.front = 0u;
-            box.right = right;
-            box.bottom = bottom;
+            box.right = static_cast<UINT>(lr.x) + lr.w;
+            box.bottom = static_cast<UINT>(lr.y) + lr.h;
             box.back = 1u;
-            const uint8_t* src_ptr =
-                curr_bgra + static_cast<size_t>(r.y) * stride_bytes + static_cast<size_t>(r.x) * 4u;
+            const uint8_t* src_ptr = curr_bgra +
+                                     static_cast<size_t>(cy + lr.y) * stride_bytes +
+                                     static_cast<size_t>(cx + lr.x) * 4u;
             context_->UpdateSubresource(dst_tex, 0, &box, src_ptr, stride_bytes, 0);
         }
     };
 
-    // Optimization 2: Skip FrameGen on tiny dirty-rect updates (cursor blink, clock tick, single-char typing).
+    // Optimization 2: Skip FrameGen on tiny dirty-rect updates (cursor blink, clock tick, single-char typing, thin hover bars).
     // Update `curr_tex_` IN PLACE so GPU textures stay 100% synced without swapping `prev_tex_` or triggering GPU passes.
-    if (FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(width, height, dirty_bounds.w, dirty_bounds.h)) {
-        bool updated_curr = false;
-        if (has_valid_dirty_rect) {
-            upload_dirty_rects(curr_tex_);
-            updated_curr = true;
-        } else if (dirty_bounds.w > 0u && dirty_bounds.h > 0u &&
-                   dirty_bounds.x < width && dirty_bounds.y < height) {
-            const uint32_t right = std::min<uint32_t>(width, static_cast<uint32_t>(dirty_bounds.x) + dirty_bounds.w);
-            const uint32_t bottom = std::min<uint32_t>(height, static_cast<uint32_t>(dirty_bounds.y) + dirty_bounds.h);
-            if (right > dirty_bounds.x && bottom > dirty_bounds.y) {
-                D3D11_BOX box = {};
-                box.left = dirty_bounds.x;
-                box.top = dirty_bounds.y;
-                box.front = 0u;
-                box.right = right;
-                box.bottom = bottom;
-                box.back = 1u;
-                const uint8_t* src_ptr = curr_bgra + static_cast<size_t>(dirty_bounds.y) * stride_bytes +
-                                         static_cast<size_t>(dirty_bounds.x) * 4u;
-                context_->UpdateSubresource(curr_tex_, 0, &box, src_ptr, stride_bytes, 0);
-                updated_curr = true;
-            }
-        }
-
-        if (updated_curr) {
+    if (FrameGenPacer::ShouldSkipFrameGenForDirtyRegion(cw, ch, local_bw, local_bh)) {
+        if (!local_rects.empty()) {
+            upload_local_rects(curr_tex_);
             pyr_curr_valid_ = false;
             cached_out_valid_ = false;
         }
@@ -1918,13 +2158,23 @@ bool D3DFrameInterpolator::PushFramePair(ID2D1RenderTarget* d2d_rt,
     neural_ready_ = false;
     cached_out_valid_ = false;
 
-    const uint64_t total_area = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
-    if (has_valid_dirty_rect && (dirty_area_sum * 100u < total_area * 65u)) {
+    const uint64_t crop_area = static_cast<uint64_t>(cw) * static_cast<uint64_t>(ch);
+    if (!local_rects.empty() && (dirty_area_sum * 100u < crop_area * 65u)) {
         // Fast VRAM-to-VRAM copy preserves untouched pixels from frame N-1, then upload only dirty rects.
         context_->CopyResource(curr_tex_, prev_tex_);
-        upload_dirty_rects(curr_tex_);
+        upload_local_rects(curr_tex_);
+        dirty_local_x_ = min_lx;
+        dirty_local_y_ = min_ly;
+        dirty_local_w_ = local_bw;
+        dirty_local_h_ = local_bh;
     } else {
-        context_->UpdateSubresource(curr_tex_, 0, nullptr, curr_bgra, stride_bytes, 0);
+        const uint8_t* crop_ptr =
+            curr_bgra + static_cast<size_t>(cy) * stride_bytes + static_cast<size_t>(cx) * 4u;
+        context_->UpdateSubresource(curr_tex_, 0, nullptr, crop_ptr, stride_bytes, 0);
+        dirty_local_x_ = 0u;
+        dirty_local_y_ = 0u;
+        dirty_local_w_ = cw;
+        dirty_local_h_ = ch;
     }
 
     if (d2d_rt) {
@@ -1943,8 +2193,11 @@ ID2D1Bitmap* D3DFrameInterpolator::SynthesizeBeforeD2D(ID2D1RenderTarget* d2d_rt
         return nullptr;
     }
 
+    const FrameGenMode effective_mode =
+        (is_warp_ && mode == FrameGenMode::Neural) ? FrameGenMode::OpticalFlow : mode;
+
     float alpha = 1.0f;
-    if (!pacer_.SampleAlpha(now_ms, mode, &alpha)) {
+    if (!pacer_.SampleAlpha(now_ms, effective_mode, &alpha)) {
         return nullptr;
     }
 
@@ -1954,14 +2207,26 @@ ID2D1Bitmap* D3DFrameInterpolator::SynthesizeBeforeD2D(ID2D1RenderTarget* d2d_rt
 
     // Optimization 3a: Fast zero-pass cursor redraw path (`WM_MOUSEMOVE` between display ticks).
     if (FrameGenPacer::ShouldReuseCachedSynthesis(
-            cached_out_valid_, alpha, cached_out_alpha_, mode, cached_out_mode_) &&
+            cached_out_valid_, alpha, cached_out_alpha_, effective_mode, cached_out_mode_) &&
         out_d2d_bitmap_ != nullptr) {
         return out_d2d_bitmap_;
     }
 
+    const bool use_neural = (effective_mode == FrameGenMode::Neural);
+    const bool need_heavy_passes =
+        !pyr_prev_valid_ || !pyr_curr_valid_ || !flow_ready_ || (use_neural && !neural_ready_);
+    if (need_heavy_passes && gpu_query_in_flight_ && gpu_done_query_) {
+        const HRESULT qhr = context_->GetData(gpu_done_query_, nullptr, 0, 0);
+        if (qhr == S_FALSE) {
+            return (cached_out_valid_ && cached_out_mode_ == effective_mode && out_d2d_bitmap_)
+                       ? out_d2d_bitmap_
+                       : nullptr;
+        }
+        gpu_query_in_flight_ = false;
+    }
+
     ScopedD3D11State saved_state(context_);
 
-    const bool use_neural = (mode == FrameGenMode::Neural);
     const FLOAT blend_factor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     context_->IASetInputLayout(nullptr);
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1981,10 +2246,15 @@ ID2D1Bitmap* D3DFrameInterpolator::SynthesizeBeforeD2D(ID2D1RenderTarget* d2d_rt
         context_->OMSetRenderTargets(4, null_rtvs, nullptr);
     };
 
-    const D3D11_VIEWPORT full_vp = MakeViewport(tex_width_, tex_height_);
-    const D3D11_VIEWPORT half_vp = MakeViewport(half_width_, half_height_);
-    const D3D11_VIEWPORT qtr_vp = MakeViewport(qtr_width_, qtr_height_);
-    const D3D11_VIEWPORT eig_vp = MakeViewport(eig_width_, eig_height_);
+    auto set_vp_and_scissor = [&](uint32_t w, uint32_t h, const D3D11_RECT& sc) {
+        const D3D11_VIEWPORT vp = MakeViewport(w, h);
+        context_->RSSetViewports(1, &vp);
+        context_->RSSetScissorRects(1, &sc);
+    };
+    auto set_vp_and_full_scissor = [&](uint32_t w, uint32_t h) {
+        const D3D11_RECT full_sc{0, 0, static_cast<LONG>(w), static_cast<LONG>(h)};
+        set_vp_and_scissor(w, h, full_sc);
+    };
 
     unbind_all();
 
@@ -1992,27 +2262,27 @@ ID2D1Bitmap* D3DFrameInterpolator::SynthesizeBeforeD2D(ID2D1RenderTarget* d2d_rt
                              RenderTarget2D& half_rt,
                              RenderTarget2D& qtr_rt,
                              RenderTarget2D& eig_rt) {
-        // Pass 1a: Full -> Half (1/2)
+        // Pass 1a: Full -> Working Grid
         UpdatePassParams(0.5f, use_neural, tex_width_, tex_height_, half_width_, half_height_);
-        context_->RSSetViewports(1, &half_vp);
+        set_vp_and_full_scissor(half_width_, half_height_);
         context_->PSSetShader(ps_downsample_half_, nullptr, 0);
         context_->OMSetRenderTargets(1, &half_rt.rtv, nullptr);
         context_->PSSetShaderResources(0, 1, &src_srv);
         context_->Draw(3, 0);
         unbind_all();
 
-        // Pass 1b (Level 1): Half -> Quarter (1/4)
+        // Pass 1b (Level 1): Working Grid -> Quarter (1/2 of grid)
         UpdatePassParams(0.5f, use_neural, half_width_, half_height_, qtr_width_, qtr_height_);
-        context_->RSSetViewports(1, &qtr_vp);
+        set_vp_and_full_scissor(qtr_width_, qtr_height_);
         context_->PSSetShader(ps_downsample_pyr_, nullptr, 0);
         context_->OMSetRenderTargets(1, &qtr_rt.rtv, nullptr);
         context_->PSSetShaderResources(0, 1, &half_rt.srv);
         context_->Draw(3, 0);
         unbind_all();
 
-        // Pass 1b (Level 2): Quarter -> Eighth (1/8)
+        // Pass 1b (Level 2): Quarter -> Eighth (1/4 of grid)
         UpdatePassParams(0.5f, use_neural, qtr_width_, qtr_height_, eig_width_, eig_height_);
-        context_->RSSetViewports(1, &eig_vp);
+        set_vp_and_full_scissor(eig_width_, eig_height_);
         context_->PSSetShader(ps_downsample_pyr_, nullptr, 0);
         context_->OMSetRenderTargets(1, &eig_rt.rtv, nullptr);
         context_->PSSetShaderResources(0, 1, &qtr_rt.srv);
@@ -2034,8 +2304,8 @@ ID2D1Bitmap* D3DFrameInterpolator::SynthesizeBeforeD2D(ID2D1RenderTarget* d2d_rt
     if (!flow_ready_) {
         UpdatePassParams(0.5f, use_neural, qtr_width_, qtr_height_, eig_width_, eig_height_);
 
-        // Pass 2a: Coarse Optical Flow at 1/8 (+-16 eig-px = +-128 full-res px)
-        context_->RSSetViewports(1, &eig_vp);
+        // Pass 2a: Coarse Optical Flow at coarsest grid level
+        set_vp_and_full_scissor(eig_width_, eig_height_);
         context_->OMSetRenderTargets(1, &flow_eig_.rtv, nullptr);
         context_->PSSetShader(ps_flow_coarse_eig_, nullptr, 0);
         ID3D11ShaderResourceView* p2a_srvs[2] = {pyr_prev_eig_.srv, pyr_curr_eig_.srv};
@@ -2043,8 +2313,8 @@ ID2D1Bitmap* D3DFrameInterpolator::SynthesizeBeforeD2D(ID2D1RenderTarget* d2d_rt
         context_->Draw(3, 0);
         unbind_all();
 
-        // Pass 2b: Flow Refinement at 1/4 (+-4 qtr-px around 2x upsampled 1/8 prior)
-        context_->RSSetViewports(1, &qtr_vp);
+        // Pass 2b: Flow Refinement at intermediate grid level
+        set_vp_and_full_scissor(qtr_width_, qtr_height_);
         context_->OMSetRenderTargets(1, &flow_qtr_.rtv, nullptr);
         context_->PSSetShader(ps_flow_refine_qtr_, nullptr, 0);
         ID3D11ShaderResourceView* p2b_srvs[3] = {pyr_prev_qtr_.srv, pyr_curr_qtr_.srv, flow_eig_.srv};
@@ -2052,8 +2322,8 @@ ID2D1Bitmap* D3DFrameInterpolator::SynthesizeBeforeD2D(ID2D1RenderTarget* d2d_rt
         context_->Draw(3, 0);
         unbind_all();
 
-        // Pass 2c: Flow Refinement at 1/2 (+-3 half-px + 0.5 subpixel -> +-150 full-res px total)
-        context_->RSSetViewports(1, &half_vp);
+        // Pass 2c: Flow Refinement at working grid level
+        set_vp_and_full_scissor(half_width_, half_height_);
         context_->OMSetRenderTargets(1, &flow_half_coarse_.rtv, nullptr);
         context_->PSSetShader(ps_flow_refine_half_, nullptr, 0);
         ID3D11ShaderResourceView* p2c_srvs[3] = {pyr_prev_half_.srv, pyr_curr_half_.srv, flow_qtr_.srv};
@@ -2065,12 +2335,44 @@ ID2D1Bitmap* D3DFrameInterpolator::SynthesizeBeforeD2D(ID2D1RenderTarget* d2d_rt
     }
 
     // Optimization 3b: Run 3-Layer 8 -> 16 -> 16 -> 7 Neural Residual CNN ONCE per RFB frame pair
-    // at canonical `alpha = 0.5f` (preserving full v2 refined flow, occlusion, text protection & RGB repair).
+    // at canonical `alpha = 0.5f` with hardware scissor culling on partial dirty updates.
     if (use_neural && !neural_ready_) {
         UpdatePassParams(0.5f, true, half_width_, half_height_, tex_width_, tex_height_);
-        context_->RSSetViewports(1, &half_vp);
+
+        uint32_t sc_l = 0;
+        uint32_t sc_t = 0;
+        uint32_t sc_r = half_width_;
+        uint32_t sc_b = half_height_;
+        const bool use_scissor = FrameGenPacer::ComputeDirtyGridScissor(
+            tex_width_, tex_height_, half_width_, half_height_,
+            dirty_local_x_, dirty_local_y_, dirty_local_w_, dirty_local_h_,
+            10u, &sc_l, &sc_t, &sc_r, &sc_b);
+        if (use_scissor) {
+            const FLOAT clear_flow[4] = {0.0f, 0.0f, 0.5f, 0.0f};
+            const FLOAT clear_res[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            context_->ClearRenderTargetView(flow_half_refined_.rtv, clear_flow);
+            context_->ClearRenderTargetView(rgb_residual_.rtv, clear_res);
+        }
+
+        auto make_halo_rect = [&](uint32_t halo) -> D3D11_RECT {
+            if (!use_scissor) {
+                return D3D11_RECT{0, 0, static_cast<LONG>(half_width_), static_cast<LONG>(half_height_)};
+            }
+            uint32_t l = 0, t = 0, r = half_width_, b = half_height_;
+            FrameGenPacer::ComputeDirtyGridScissor(
+                tex_width_, tex_height_, half_width_, half_height_,
+                dirty_local_x_, dirty_local_y_, dirty_local_w_, dirty_local_h_,
+                halo, &l, &t, &r, &b);
+            return D3D11_RECT{
+                static_cast<LONG>(l), static_cast<LONG>(t), static_cast<LONG>(r), static_cast<LONG>(b)};
+        };
+        const D3D11_RECT sc_c1 = make_halo_rect(12u);
+        const D3D11_RECT sc_c2 = make_halo_rect(11u);
+        const D3D11_RECT sc_c3 = D3D11_RECT{
+            static_cast<LONG>(sc_l), static_cast<LONG>(sc_t), static_cast<LONG>(sc_r), static_cast<LONG>(sc_b)};
 
         // Pass 3a: Conv1 (8 -> 16 + ReLU) -> 4 MRTs (`hidden1_[0..3]`)
+        set_vp_and_scissor(half_width_, half_height_, sc_c1);
         ID3D11RenderTargetView* h1_rtvs[4] = {
             hidden1_[0].rtv, hidden1_[1].rtv, hidden1_[2].rtv, hidden1_[3].rtv};
         context_->OMSetRenderTargets(4, h1_rtvs, nullptr);
@@ -2083,18 +2385,26 @@ ID2D1Bitmap* D3DFrameInterpolator::SynthesizeBeforeD2D(ID2D1RenderTarget* d2d_rt
         unbind_all();
 
         // Pass 3b: Conv2 (16 -> 16 + skip + ReLU) -> 4 MRTs (`hidden2_[0..3]`)
+        set_vp_and_scissor(half_width_, half_height_, sc_c2);
         ID3D11RenderTargetView* h2_rtvs[4] = {
             hidden2_[0].rtv, hidden2_[1].rtv, hidden2_[2].rtv, hidden2_[3].rtv};
         context_->OMSetRenderTargets(4, h2_rtvs, nullptr);
         context_->PSSetConstantBuffers(1, 1, &cb_conv2_);
         context_->PSSetShader(ps_neural_conv2_, nullptr, 0);
-        ID3D11ShaderResourceView* c2_srvs[4] = {
-            hidden1_[0].srv, hidden1_[1].srv, hidden1_[2].srv, hidden1_[3].srv};
-        context_->PSSetShaderResources(0, 4, c2_srvs);
+        ID3D11ShaderResourceView* c2_srvs[7] = {
+            hidden1_[0].srv,
+            hidden1_[1].srv,
+            hidden1_[2].srv,
+            hidden1_[3].srv,
+            flow_half_coarse_.srv,
+            pyr_prev_half_.srv,
+            pyr_curr_half_.srv};
+        context_->PSSetShaderResources(0, 7, c2_srvs);
         context_->Draw(3, 0);
         unbind_all();
 
         // Pass 3c: Conv3 (16 -> 7) -> 2 MRTs (`flow_half_refined_`, `rgb_residual_`)
+        set_vp_and_scissor(half_width_, half_height_, sc_c3);
         ID3D11RenderTargetView* c3_rtvs[2] = {flow_half_refined_.rtv, rgb_residual_.rtv};
         context_->OMSetRenderTargets(2, c3_rtvs, nullptr);
         context_->PSSetConstantBuffers(1, 1, &cb_conv3_);
@@ -2119,7 +2429,7 @@ ID2D1Bitmap* D3DFrameInterpolator::SynthesizeBeforeD2D(ID2D1RenderTarget* d2d_rt
     UpdatePassParams(alpha, use_neural, half_width_, half_height_, tex_width_, tex_height_);
     ID3D11ShaderResourceView* active_flow_srv =
         use_neural ? flow_half_refined_.srv : flow_half_coarse_.srv;
-    context_->RSSetViewports(1, &full_vp);
+    set_vp_and_full_scissor(tex_width_, tex_height_);
     context_->OMSetRenderTargets(1, &out_rt_.rtv, nullptr);
     context_->PSSetShader(ps_warp_, nullptr, 0);
     ID3D11ShaderResourceView* warp_srvs[4] = {
@@ -2131,9 +2441,14 @@ ID2D1Bitmap* D3DFrameInterpolator::SynthesizeBeforeD2D(ID2D1RenderTarget* d2d_rt
     context_->Draw(3, 0);
     unbind_all();
 
+    if (need_heavy_passes && gpu_done_query_) {
+        context_->End(gpu_done_query_);
+        gpu_query_in_flight_ = true;
+    }
+
     cached_out_valid_ = true;
     cached_out_alpha_ = alpha;
-    cached_out_mode_ = mode;
+    cached_out_mode_ = effective_mode;
 
     // `saved_state` destructor restores original D3D11 state cleanly before Direct2D `BeginDraw()` reads `out_rt_.tex`.
     return out_d2d_bitmap_;

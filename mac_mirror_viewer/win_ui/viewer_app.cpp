@@ -319,6 +319,72 @@ void ViewerApp::CycleFrameGenMode() {
     needs_render_ = true;
 }
 
+void ViewerApp::RecomputeActiveDisplayCrop(uint32_t fb_w, uint32_t fb_h) {
+    Rect next_crop{};
+    const size_t n = last_display_ctx_.displays.size();
+    if (n >= 2u && fb_w > 0 && fb_h > 0) {
+        size_t main_idx = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (last_display_ctx_.displays[i].is_main) {
+                main_idx = i;
+                break;
+            }
+        }
+        Rect computed{};
+        if (ComputeDisplayFramebufferRect(last_display_ctx_, main_idx, fb_w, fb_h, &computed)) {
+            next_crop = computed;
+        }
+    }
+
+    last_crop_fb_w_ = fb_w;
+    last_crop_fb_h_ = fb_h;
+
+    if (next_crop.x != active_display_crop_.x || next_crop.y != active_display_crop_.y ||
+        next_crop.w != active_display_crop_.w || next_crop.h != active_display_crop_.h) {
+        active_display_crop_ = next_crop;
+        renderer_.ResetScrollAnimation();
+        if (session_) {
+            session_->SetUpdateRegion(active_display_crop_);
+        }
+        needs_render_ = true;
+    }
+}
+
+void ViewerApp::SyncRemoteDisplays(const RemoteTextContext& helper_snap, uint32_t fb_w, uint32_t fb_h) {
+    if (!helper_snap.connected || helper_snap.displays.empty()) {
+        if (!last_display_ctx_.displays.empty() || active_display_crop_.w > 0 || active_display_crop_.h > 0) {
+            last_display_ctx_ = RemoteTextContext{};
+            active_display_crop_ = Rect{};
+            if (session_) {
+                session_->SetUpdateRegion(Rect{});
+            }
+            needs_render_ = true;
+        }
+        return;
+    }
+
+    const bool changed =
+        (last_display_ctx_.displays != helper_snap.displays) ||
+        (std::fabs(last_display_ctx_.desktop_x - helper_snap.desktop_x) > 0.5f) ||
+        (std::fabs(last_display_ctx_.desktop_y - helper_snap.desktop_y) > 0.5f) ||
+        (std::fabs(last_display_ctx_.desktop_w - helper_snap.desktop_w) > 0.5f) ||
+        (std::fabs(last_display_ctx_.desktop_h - helper_snap.desktop_h) > 0.5f) ||
+        (last_crop_fb_w_ != fb_w) || (last_crop_fb_h_ != fb_h);
+
+    if (changed) {
+        last_display_ctx_.connected = true;
+        last_display_ctx_.screen_w = helper_snap.screen_w;
+        last_display_ctx_.screen_h = helper_snap.screen_h;
+        last_display_ctx_.desktop_x = helper_snap.desktop_x;
+        last_display_ctx_.desktop_y = helper_snap.desktop_y;
+        last_display_ctx_.desktop_w = helper_snap.desktop_w;
+        last_display_ctx_.desktop_h = helper_snap.desktop_h;
+        last_display_ctx_.displays = helper_snap.displays;
+
+        RecomputeActiveDisplayCrop(fb_w, fb_h);
+    }
+}
+
 void ViewerApp::ToggleMagicTyping() {
     options_.prefs.magic_typing = !options_.prefs.magic_typing;
     magic_overlay_.SetEnabled(options_.prefs.magic_typing);
@@ -849,10 +915,29 @@ bool ViewerApp::MapClientToRemote(float client_x,
     if (fb_w == 0 || fb_h == 0 || vp.width() <= 1.0f || vp.height() <= 1.0f) {
         return false;
     }
+    uint32_t crop_x = 0;
+    uint32_t crop_y = 0;
+    uint32_t crop_w = fb_w;
+    uint32_t crop_h = fb_h;
+    if (active_display_crop_.w > 0 && active_display_crop_.h > 0 &&
+        active_display_crop_.x < fb_w && active_display_crop_.y < fb_h) {
+        crop_x = active_display_crop_.x;
+        crop_y = active_display_crop_.y;
+        crop_w = std::min<uint32_t>(active_display_crop_.w, fb_w - crop_x);
+        crop_h = std::min<uint32_t>(active_display_crop_.h, fb_h - crop_y);
+        if (crop_w == 0 || crop_h == 0) {
+            crop_x = 0;
+            crop_y = 0;
+            crop_w = fb_w;
+            crop_h = fb_h;
+        }
+    }
     const float rel_x = std::clamp((client_x - vp.left) / vp.width(), 0.0f, 1.0f);
     const float rel_y = std::clamp((client_y - vp.top) / vp.height(), 0.0f, 1.0f);
-    const uint32_t rx = std::min<uint32_t>(fb_w - 1u, static_cast<uint32_t>(rel_x * static_cast<float>(fb_w)));
-    const uint32_t ry = std::min<uint32_t>(fb_h - 1u, static_cast<uint32_t>(rel_y * static_cast<float>(fb_h)));
+    const uint32_t rx = std::min<uint32_t>(
+        fb_w - 1u, crop_x + std::min<uint32_t>(crop_w - 1u, static_cast<uint32_t>(rel_x * static_cast<float>(crop_w))));
+    const uint32_t ry = std::min<uint32_t>(
+        fb_h - 1u, crop_y + std::min<uint32_t>(crop_h - 1u, static_cast<uint32_t>(rel_y * static_cast<float>(crop_h))));
     *out_x = static_cast<uint16_t>(rx);
     *out_y = static_cast<uint16_t>(ry);
     return true;
@@ -1506,6 +1591,7 @@ void ViewerApp::UpdateAnimationsAndTimers(uint64_t now_ms) {
         }
 
         const RemoteTextContext helper_snap = helper_client_.GetSnapshot();
+        SyncRemoteDisplays(helper_snap, renderer_.remote_fb_width(), renderer_.remote_fb_height());
         magic_overlay_.UpdateHelperContext(
             helper_snap, renderer_.remote_fb_width(), renderer_.remote_fb_height(), now_ms);
         if (helper_snap.connected != last_helper_connected_) {
@@ -1575,7 +1661,8 @@ void ViewerApp::RenderNow() {
     if (!hwnd_) return;
 
     const uint64_t now_ms = NowMs();
-    renderer_.SyncFramebuffer(session_.get(), now_ms, &magic_overlay_);
+    renderer_.SyncFramebuffer(
+        session_.get(), now_ms, &magic_overlay_, options_.prefs.frame_gen_mode, active_display_crop_);
     if (session_) {
         last_rendered_frame_gen_ = session_->GetFrameGeneration();
     }
@@ -1617,6 +1704,7 @@ void ViewerApp::RenderNow() {
     ui.magic_helper_connected = magic_overlay_.helper_connected();
     ui.magic_helper_ax_trusted = magic_overlay_.helper_ax_trusted();
     ui.magic_overlay = magic_overlay_.BuildRenderState(now_ms);
+    ui.display_crop = active_display_crop_;
 
     renderer_.RenderFrame(ui, &hit_regions_);
     if (ui.magic_overlay.active) {

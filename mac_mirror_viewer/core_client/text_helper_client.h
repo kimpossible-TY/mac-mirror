@@ -6,10 +6,28 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
+#include "rfb_session.h"
 #include "rfb_transport.h"
 
 namespace mac_mirror {
+
+struct RemoteDisplayInfo {
+    uint32_t id = 0;
+    float x = 0.0f;
+    float y = 0.0f;
+    float w = 0.0f;
+    float h = 0.0f;
+    float scale = 1.0f;
+    bool is_main = false;
+
+    bool operator==(const RemoteDisplayInfo& o) const noexcept {
+        return id == o.id && x == o.x && y == o.y && w == o.w && h == o.h &&
+               scale == o.scale && is_main == o.is_main;
+    }
+    bool operator!=(const RemoteDisplayInfo& o) const noexcept { return !(*this == o); }
+};
 
 // Non-sensitive Accessibility & Input Source metadata received from mac-mirror-helper.
 struct RemoteTextContext {
@@ -24,7 +42,12 @@ struct RemoteTextContext {
 
     float screen_w = 0.0f;
     float screen_h = 0.0f;
+    float desktop_x = 0.0f;
+    float desktop_y = 0.0f;
+    float desktop_w = 0.0f;
+    float desktop_h = 0.0f;
     float scale = 1.0f;
+    std::vector<RemoteDisplayInfo> displays;
 
     bool caret_valid = false;
     float caret_x = 0.0f;
@@ -49,6 +72,15 @@ struct RemoteTextContext {
 // Parses a single NDJSON line emitted by mac-mirror-helper into out_ctx.
 // Returns true if the line was valid v1 context JSON.
 bool ParseRemoteTextContextJson(const std::string& json_line, RemoteTextContext* out_ctx);
+
+// Maps a display from ctx.displays[display_index] (in CoreGraphics global logical coordinates
+// relative to ctx.desktop_x/y/w/h) into clamped RFB framebuffer pixel coordinates.
+// Returns false if display_index is out of bounds or desktop/fb dimensions are invalid.
+bool ComputeDisplayFramebufferRect(const RemoteTextContext& ctx,
+                                   size_t display_index,
+                                   uint32_t fb_w,
+                                   uint32_t fb_h,
+                                   Rect* out_rect) noexcept;
 
 // Silent, auto-reconnecting background TCP/SOCKS5 client for mac-mirror-helper.
 // If the Mac helper is not running, backs off peacefully with near-zero overhead

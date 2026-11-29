@@ -97,6 +97,10 @@ struct RenderUiState {
     bool magic_helper_connected = false;
     bool magic_helper_ax_trusted = false;
     MagicOverlayRenderState magic_overlay;
+
+    // Main display crop in remote framebuffer pixel coordinates when Mac has multiple displays.
+    // Empty (w == 0 || h == 0) renders the full framebuffer.
+    Rect display_crop{};
 };
 
 struct UiHitRegions {
@@ -138,7 +142,9 @@ public:
     // Uploads any new dirty rectangles from session if GetFrameGeneration() advanced.
     void SyncFramebuffer(RfbSession* session,
                          uint64_t now_ms,
-                         MagicTextOverlayEngine* magic_overlay = nullptr);
+                         MagicTextOverlayEngine* magic_overlay = nullptr,
+                         FrameGenMode frame_gen_mode = FrameGenMode::Off,
+                         const Rect& active_crop = Rect{});
 
     const uint8_t* last_fb_bgra() const noexcept {
         return prev_fb_bgra_.empty() ? nullptr : prev_fb_bgra_.data();
@@ -222,7 +228,12 @@ private:
                         bool show_caret,
                         float dpi_scale);
     void DrawFloatingHud(const RenderUiState& state, UiHitRegions* regions);
-    void DrawMagicTextOverlay(const RenderUiState& state, const RectF& remote_viewport);
+    void DrawMagicTextOverlay(const RenderUiState& state,
+                              const RectF& remote_viewport,
+                              float crop_x,
+                              float crop_y,
+                              float crop_w,
+                              float crop_h);
     bool EnsureMagicTextFormat(float font_px, bool monospace);
     void DrawMacVectorCursor(float x, float y, float scale);
 
