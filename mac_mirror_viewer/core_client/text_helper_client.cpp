@@ -437,6 +437,29 @@ void TextHelperClient::Stop() {
     }
 }
 
+bool TextHelperClient::SendToggleLanguage() {
+    if (!connected_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    static constexpr char kCmd[] = "{\"cmd\":\"toggle_lang\"}\n";
+    return transport_.SendAll(kCmd, sizeof(kCmd) - 1u);
+}
+
+bool TextHelperClient::SendScrollPixels(int32_t dy, int32_t dx) {
+    if (!connected_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (dy == 0 && dx == 0) {
+        return true;
+    }
+    const int32_t cdy = std::clamp<int32_t>(dy, -1200, 1200);
+    const int32_t cdx = std::clamp<int32_t>(dx, -1200, 1200);
+    const std::string cmd =
+        "{\"cmd\":\"scroll\",\"dy\":" + std::to_string(cdy) +
+        ",\"dx\":" + std::to_string(cdx) + "}\n";
+    return transport_.SendAll(cmd.data(), cmd.size());
+}
+
 RemoteTextContext TextHelperClient::GetSnapshot(uint64_t max_age_ms) const {
     RemoteTextContext snap{};
     {

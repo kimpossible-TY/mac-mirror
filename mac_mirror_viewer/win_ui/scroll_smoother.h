@@ -12,11 +12,13 @@ namespace mac_mirror {
 
 // Converts raw Win32 WM_MOUSEWHEEL / WM_MOUSEHWHEEL deltas (where one standard
 // mouse detent is 120, and precision touchpads / smooth wheels emit small
-// fractional deltas like 10..40) into responsive, direction-safe scroll steps.
+// fractional deltas like 10..40) into responsive, direction-safe scroll steps
+// (RFB fallback) or native macOS pixel deltas (mac-mirror-helper direct scroll).
 class ScrollWheelAccumulator {
 public:
-    static constexpr int kStepDelta = 40;        // WHEEL_DELTA (120) / 3
+    static constexpr int kStepDelta = 20;        // WHEEL_DELTA (120) / 6 -> crisp RFB scroll speed
     static constexpr uint64_t kIdleResetMs = 250u;
+    static constexpr float kBasePixelsPerDetent = 84.0f;  // ~70-90px per Windows notch on macOS
 
     int Accumulate(int delta, uint64_t now_ms) noexcept {
         if (delta == 0) {
@@ -40,10 +42,53 @@ public:
         return steps;
     }
 
+    // Converts a raw Win32 wheel delta into macOS logical pixels with smooth
+    // velocity-aware acceleration for rapid mouse-wheel spinning (1.0x -> 1.8x).
+    int AccumulatePixels(int delta, uint64_t now_ms) noexcept {
+        if (delta == 0) {
+            return 0;
+        }
+        const int sign = (delta > 0) ? 1 : -1;
+        if (has_last_px_event_ && now_ms >= last_px_event_ms_) {
+            const uint64_t dt = now_ms - last_px_event_ms_;
+            if (dt >= kIdleResetMs || sign != last_px_sign_) {
+                px_burst_streak_ = 0;
+                px_remainder_ = 0.0f;
+            } else if (dt <= 95u && std::abs(delta) >= 60) {
+                px_burst_streak_ = std::min(px_burst_streak_ + 1, 6);
+            } else if (dt > 140u && px_burst_streak_ > 0) {
+                --px_burst_streak_;
+            }
+        } else {
+            px_burst_streak_ = 0;
+            px_remainder_ = 0.0f;
+        }
+        has_last_px_event_ = true;
+        last_px_event_ms_ = now_ms;
+        last_px_sign_ = sign;
+
+        // 1.0x on single notch, smoothly ramping up to 1.8x during rapid continuous spin.
+        const float accel = 1.0f + std::min(0.8f, static_cast<float>(px_burst_streak_) * 0.16f);
+        const float raw_px = (static_cast<float>(delta) * (kBasePixelsPerDetent / 120.0f) * accel) + px_remainder_;
+        int whole_px = static_cast<int>(std::trunc(raw_px));
+        if (whole_px == 0 && std::fabs(raw_px) >= 0.5f) {
+            whole_px = sign;
+            px_remainder_ = 0.0f;
+        } else {
+            px_remainder_ = raw_px - static_cast<float>(whole_px);
+        }
+        return std::clamp(whole_px, -1200, 1200);
+    }
+
     void Reset() noexcept {
         accum_ = 0;
         has_last_event_ = false;
         last_event_ms_ = 0;
+        px_remainder_ = 0.0f;
+        has_last_px_event_ = false;
+        last_px_event_ms_ = 0;
+        last_px_sign_ = 0;
+        px_burst_streak_ = 0;
     }
 
     int remainder() const noexcept { return accum_; }
@@ -52,6 +97,12 @@ private:
     int accum_ = 0;
     bool has_last_event_ = false;
     uint64_t last_event_ms_ = 0;
+
+    float px_remainder_ = 0.0f;
+    bool has_last_px_event_ = false;
+    uint64_t last_px_event_ms_ = 0;
+    int last_px_sign_ = 0;
+    int px_burst_streak_ = 0;
 };
 
 struct ScrollRegion {

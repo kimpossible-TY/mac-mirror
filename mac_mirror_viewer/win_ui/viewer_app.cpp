@@ -995,6 +995,29 @@ void ViewerApp::HandleRemoteMouseWheel(float x, float y, int delta, bool horizon
 
     ScrollWheelAccumulator* accum = horizontal ? &wheel_accum_h_ : &wheel_accum_v_;
     const uint64_t now_ms = NowMs();
+
+    // Fast path: when mac-mirror-helper is connected with Accessibility permission,
+    // inject native pixel-level macOS CGEvent scroll directly over port 5901 (0ms throttle,
+    // smooth trackpad-like velocity & precision touchpad support).
+    if (helper_client_.IsConnected() && magic_overlay_.helper_ax_trusted()) {
+        const int px = accum->AccumulatePixels(delta, now_ms);
+        if (px == 0) return;
+        // Win32 WM_MOUSEWHEEL: +delta = scroll up -> macOS CGEvent wheel1 > 0 = scroll up.
+        // Win32 WM_MOUSEHWHEEL: +delta = scroll right -> macOS CGEvent wheel2 < 0 = scroll right.
+        const int32_t dy = horizontal ? 0 : px;
+        const int32_t dx = horizontal ? -px : 0;
+        if (helper_client_.SendScrollPixels(dy, dx)) {
+            if (horizontal) {
+                renderer_.NotifyHorizontalWheel(now_ms, px > 0 ? 1 : -1);
+            } else {
+                renderer_.NotifyVerticalWheel(now_ms, px > 0 ? 1 : -1);
+            }
+            return;
+        }
+    }
+
+    // Fallback path (no helper / no AX trust): RFB button 4/5/6/7 wheel clicks with
+    // higher per-notch scaling (6 steps/detent), 6ms pacing, and multi-click batching.
     const int steps = accum->Accumulate(delta, now_ms);
     if (steps == 0) return;
 
@@ -1479,7 +1502,8 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
                                                        renderer_.last_fb_stride(),
                                                        wparam,
                                                        lparam,
-                                                       NowMs())) {
+                                                       NowMs(),
+                                                       [this]() { return helper_client_.SendToggleLanguage(); })) {
                     needs_render_ = true;
                 }
             }
@@ -1489,7 +1513,12 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
         case WM_KEYUP:
         case WM_SYSKEYUP: {
             if (!show_modal_ && session_) {
-                key_mapper_.HandleKeyUp(session_.get(), wparam, lparam, NowMs(), &magic_overlay_);
+                key_mapper_.HandleKeyUp(session_.get(),
+                                        wparam,
+                                        lparam,
+                                        NowMs(),
+                                        &magic_overlay_,
+                                        [this]() { return helper_client_.SendToggleLanguage(); });
             }
             return 0;
         }

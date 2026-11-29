@@ -140,24 +140,30 @@ std::optional<WheelStep> AdaptiveQualityController::FlushPendingWheel(TimePoint 
         return std::nullopt;
     }
 
+    auto take_batch = [](int32_t* pending) -> int8_t {
+        const int32_t v = *pending;
+        if (v == 0) return 0;
+        const int32_t mag = std::abs(v);
+        int32_t take = 1;
+        if (mag >= 24) {
+            take = kMaxWheelBatchClicks;
+        } else if (mag >= 12) {
+            take = 3;
+        } else if (mag >= 6) {
+            take = 2;
+        }
+        take = std::min<int32_t>(take, mag);
+        const int32_t signed_take = (v > 0) ? take : -take;
+        *pending -= signed_take;
+        return static_cast<int8_t>(signed_take);
+    };
+
     WheelStep step{};
     step.x = wheel_x_;
     step.y = wheel_y_;
     step.button_mask = wheel_button_mask_;
-    if (pending_wheel_v_ > 0) {
-        step.dv = 1;
-        --pending_wheel_v_;
-    } else if (pending_wheel_v_ < 0) {
-        step.dv = -1;
-        ++pending_wheel_v_;
-    }
-    if (pending_wheel_h_ > 0) {
-        step.dh = 1;
-        --pending_wheel_h_;
-    } else if (pending_wheel_h_ < 0) {
-        step.dh = -1;
-        ++pending_wheel_h_;
-    }
+    step.dv = take_batch(&pending_wheel_v_);
+    step.dh = take_batch(&pending_wheel_h_);
 
     has_last_wheel_ = true;
     last_wheel_send_time_ = now;

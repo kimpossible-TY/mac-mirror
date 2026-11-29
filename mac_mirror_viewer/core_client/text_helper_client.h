@@ -100,6 +100,14 @@ public:
 
     bool IsConnected() const noexcept { return connected_.load(std::memory_order_acquire); }
 
+    // Sends an instant macOS TISSelectInputSource toggle command over the side-channel TCP socket.
+    // Returns true if transmitted over an active helper connection, false to fall back to RFB Control+Space.
+    bool SendToggleLanguage();
+
+    // Sends a native pixel-unit scroll command to mac-mirror-helper (CGEvent scrollWheelEvent).
+    // Returns true if transmitted over an active helper connection, false to fall back to RFB wheel clicks.
+    bool SendScrollPixels(int32_t dy, int32_t dx);
+
     // Returns a thread-safe snapshot of the latest context.
     // Marks `connected = false` if disconnected or stale (> max_age_ms).
     RemoteTextContext GetSnapshot(uint64_t max_age_ms = 3500u) const;

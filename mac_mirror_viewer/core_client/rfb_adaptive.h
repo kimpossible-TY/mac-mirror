@@ -18,8 +18,8 @@ struct PointerSample {
 struct WheelStep {
     uint16_t x = 0;
     uint16_t y = 0;
-    int8_t dv = 0;  // -1, 0, or +1 vertical wheel step
-    int8_t dh = 0;  // -1, 0, or +1 horizontal wheel step
+    int8_t dv = 0;  // -4..+4 vertical wheel clicks (batched when backlog grows)
+    int8_t dh = 0;  // -4..+4 horizontal wheel clicks
     uint8_t button_mask = 0;
 };
 
@@ -42,8 +42,9 @@ public:
     static constexpr auto kBurstHoldDuration = std::chrono::milliseconds(250);
     static constexpr auto kRapidMoveWindow = std::chrono::milliseconds(50);
     static constexpr auto kPointerMinInterval = std::chrono::milliseconds(6);
-    static constexpr auto kWheelStepInterval = std::chrono::milliseconds(12);
-    static constexpr int32_t kMaxQueuedWheelSteps = 24;
+    static constexpr auto kWheelStepInterval = std::chrono::milliseconds(6);
+    static constexpr int32_t kMaxQueuedWheelSteps = 96;
+    static constexpr int32_t kMaxWheelBatchClicks = 4;
     static constexpr size_t kRapidMoveThreshold = 3;
 
     explicit AdaptiveQualityController(QualityMode initial_mode = QualityMode::Adaptive);

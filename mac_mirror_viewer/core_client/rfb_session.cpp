@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -94,6 +95,7 @@ public:
             {
                 std::lock_guard<std::mutex> klock(key_mutex_);
                 key_queue_.Clear();
+                lang_toggle_fns_.clear();
             }
 
             worker_ = std::thread(&RfbSessionImpl::WorkerMain, this);
@@ -135,6 +137,7 @@ public:
         {
             std::lock_guard<std::mutex> klock(key_mutex_);
             key_queue_.Clear();
+            lang_toggle_fns_.clear();
         }
         transport_.Close();
         if (state_.load(std::memory_order_acquire) != SessionState::Error) {
@@ -258,6 +261,19 @@ public:
         {
             std::lock_guard<std::mutex> lock(key_mutex_);
             key_queue_.EnqueueTap(keysym, group_id, cancellable, hold_ms, RfbKeyQueue::Clock::now());
+        }
+        key_cv_.notify_one();
+    }
+
+    void EnqueueLanguageToggle(std::function<bool()> fast_toggle_fn) override {
+        if (config_.view_only || GetState() != SessionState::Connected) {
+            return;
+        }
+        MarkInputActivity();
+        {
+            std::lock_guard<std::mutex> lock(key_mutex_);
+            lang_toggle_fns_.push_back(std::move(fast_toggle_fn));
+            key_queue_.EnqueueLanguageToggle(RfbKeyQueue::Clock::now());
         }
         key_cv_.notify_one();
     }
@@ -391,27 +407,32 @@ private:
 
     bool SendWireWheelStep(const WheelStep& step) {
         const uint8_t base_mask = static_cast<uint8_t>(step.button_mask & 0x07u);
-        uint8_t batch[24];
+        // Up to kMaxWheelBatchClicks (4) clicks per axis * 2 axes * 12 bytes/click = 96 bytes max
+        uint8_t batch[96];
         size_t len = 0;
 
-        auto append_click = [&](int8_t dir, uint8_t pos_bit, uint8_t neg_bit) {
-            if (dir == 0) return;
-            const uint8_t wheel_bit = (dir > 0) ? pos_bit : neg_bit;
-            batch[len + 0] = 5u;
-            batch[len + 1] = static_cast<uint8_t>(base_mask | wheel_bit);
-            WriteBE16(batch + len + 2, step.x);
-            WriteBE16(batch + len + 4, step.y);
-            len += 6;
+        auto append_clicks = [&](int8_t dir_count, uint8_t pos_bit, uint8_t neg_bit) {
+            if (dir_count == 0) return;
+            const uint8_t wheel_bit = (dir_count > 0) ? pos_bit : neg_bit;
+            const int count = std::min<int>(std::abs(static_cast<int>(dir_count)),
+                                            AdaptiveQualityController::kMaxWheelBatchClicks);
+            for (int i = 0; i < count && (len + 12u <= sizeof(batch)); ++i) {
+                batch[len + 0] = 5u;
+                batch[len + 1] = static_cast<uint8_t>(base_mask | wheel_bit);
+                WriteBE16(batch + len + 2, step.x);
+                WriteBE16(batch + len + 4, step.y);
+                len += 6;
 
-            batch[len + 0] = 5u;
-            batch[len + 1] = base_mask;
-            WriteBE16(batch + len + 2, step.x);
-            WriteBE16(batch + len + 4, step.y);
-            len += 6;
+                batch[len + 0] = 5u;
+                batch[len + 1] = base_mask;
+                WriteBE16(batch + len + 2, step.x);
+                WriteBE16(batch + len + 4, step.y);
+                len += 6;
+            }
         };
 
-        append_click(step.dv, rfb_button::kWheelUp, rfb_button::kWheelDown);
-        append_click(step.dh, rfb_button::kWheelRight, rfb_button::kWheelLeft);
+        append_clicks(step.dv, rfb_button::kWheelUp, rfb_button::kWheelDown);
+        append_clicks(step.dh, rfb_button::kWheelRight, rfb_button::kWheelLeft);
         if (len == 0) return true;
         return transport_.SendAll(batch, len);
     }
@@ -1114,12 +1135,29 @@ private:
         }
     }
 
+    void SendSingleWireKey(uint32_t keysym, bool down) {
+        uint8_t wire[8] = {
+            4u,
+            static_cast<uint8_t>(down ? 1u : 0u),
+            0u,
+            0u,
+            0u,
+            0u,
+            0u,
+            0u,
+        };
+        WriteBE32(wire + 4, keysym);
+        transport_.SendAll(wire, sizeof(wire));
+    }
+
     void KeySenderMain() {
         std::vector<KeyWireEvent> batch;
         batch.reserve(2);
         while (!stop_requested_.load(std::memory_order_acquire)) {
             RfbKeyQueue::TimePoint next_wake{};
             bool has_due = false;
+            bool is_lang_toggle = false;
+            std::function<bool()> fast_toggle_fn;
             {
                 std::unique_lock<std::mutex> lock(key_mutex_);
                 if (key_queue_.Empty()) {
@@ -1131,29 +1169,51 @@ private:
                     }
                 }
                 const auto now = RfbKeyQueue::Clock::now();
-                has_due = key_queue_.PopDue(now, &batch, &next_wake);
+                has_due = key_queue_.PopDue(now, &batch, &next_wake, &is_lang_toggle);
                 if (!has_due && !key_queue_.Empty()) {
                     key_cv_.wait_until(lock, next_wake);
                     continue;
                 }
+                if (is_lang_toggle && !lang_toggle_fns_.empty()) {
+                    fast_toggle_fn = std::move(lang_toggle_fns_.front());
+                    lang_toggle_fns_.pop_front();
+                }
             }
 
-            if (has_due && !batch.empty() && GetState() == SessionState::Connected &&
+            if (has_due && GetState() == SessionState::Connected &&
                 !stop_requested_.load(std::memory_order_acquire)) {
-                uint8_t wire[16];
-                size_t wire_len = 0;
-                for (const KeyWireEvent& ev : batch) {
-                    if (wire_len + 8u > sizeof(wire)) break;
-                    wire[wire_len + 0] = 4u;
-                    wire[wire_len + 1] = static_cast<uint8_t>(ev.down ? 1u : 0u);
-                    wire[wire_len + 2] = 0u;
-                    wire[wire_len + 3] = 0u;
-                    WriteBE32(wire + wire_len + 4, ev.keysym);
-                    wire_len += 8u;
-                }
-                if (wire_len > 0) {
+                if (is_lang_toggle) {
                     MarkInputActivity();
-                    transport_.SendAll(wire, wire_len);
+                    const bool switched_fast = fast_toggle_fn && fast_toggle_fn();
+                    if (!switched_fast) {
+                        // Fallback when mac-mirror-helper is unavailable: send a cleanly spaced
+                        // Control_L + Space chord so macOS screensharingd never drops a micro-tap.
+                        SendSingleWireKey(rfb_keysym::kControlL, true);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(12));
+                        if (!stop_requested_.load(std::memory_order_acquire)) {
+                            SendSingleWireKey(0x0020u, true);
+                            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                            SendSingleWireKey(0x0020u, false);
+                            std::this_thread::sleep_for(std::chrono::milliseconds(6));
+                            SendSingleWireKey(rfb_keysym::kControlL, false);
+                        }
+                    }
+                } else if (!batch.empty()) {
+                    uint8_t wire[16];
+                    size_t wire_len = 0;
+                    for (const KeyWireEvent& ev : batch) {
+                        if (wire_len + 8u > sizeof(wire)) break;
+                        wire[wire_len + 0] = 4u;
+                        wire[wire_len + 1] = static_cast<uint8_t>(ev.down ? 1u : 0u);
+                        wire[wire_len + 2] = 0u;
+                        wire[wire_len + 3] = 0u;
+                        WriteBE32(wire + wire_len + 4, ev.keysym);
+                        wire_len += 8u;
+                    }
+                    if (wire_len > 0) {
+                        MarkInputActivity();
+                        transport_.SendAll(wire, wire_len);
+                    }
                 }
             }
         }
@@ -1171,6 +1231,7 @@ private:
     mutable std::mutex key_mutex_;
     std::condition_variable key_cv_;
     RfbKeyQueue key_queue_;
+    std::deque<std::function<bool()>> lang_toggle_fns_;
 
     mutable std::mutex fb_mutex_;
     std::vector<Rect> dirty_rects_;

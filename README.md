@@ -46,7 +46,7 @@ irm https://raw.githubusercontent.com/kimpossible-TY/mac-mirror/main/install.ps1
 
 What the installer does:
 1. Extracts userspace Tailscale (`tailscale.exe`, `tailscaled.exe`) to `%LOCALAPPDATA%\Programs\tailscale`.
-2. Downloads and SHA-256 verifies `mac-mirror-viewer.exe` from GitHub Release `v1.1.0` into `%LOCALAPPDATA%\Programs\mac-mirror` (falling back to TigerVNC 1.16.2 if unavailable).
+2. Downloads and SHA-256 verifies `mac-mirror-viewer.exe` from GitHub Release `v1.1.1` into `%LOCALAPPDATA%\Programs\mac-mirror` (falling back to TigerVNC 1.16.2 if unavailable).
 3. Installs `mac_vnc_tunnel.py` and registers `mac-mirror` and `mac-mirror-stop` in your PowerShell profile and `PATH`.
 4. Starts userspace `tailscaled`, signs in to Tailscale if needed, auto-detects your online macOS peer, and launches `mac-mirror-viewer.exe`.
 

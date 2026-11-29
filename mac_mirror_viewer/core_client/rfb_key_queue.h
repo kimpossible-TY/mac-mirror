@@ -35,12 +35,14 @@ public:
     static constexpr int kBusyTapSpacingMs      = 6;
     static constexpr int kBacklogTapSpacingMs   = 4;
     static constexpr int kBackspaceGuardMs      = 14;
+    static constexpr int kLangSwitchGuardMs     = 30;
     static constexpr int kDefaultMagicHoldMs    = 32;
 
     void Clear() {
         queue_.clear();
         has_last_sent_ = false;
         last_sent_was_backspace_ = false;
+        last_sent_was_lang_toggle_ = false;
         last_sent_time_ = TimePoint{};
         cancelled_count_ = 0;
         sent_count_ = 0;
@@ -88,6 +90,19 @@ public:
         queue_.push_back(item);
     }
 
+    // Enqueues a FIFO-ordered macOS input-source toggle barrier.
+    // Flushes all preceding held keystrokes so they transmit before the switch,
+    // and enforces kLangSwitchGuardMs before the next keystroke so fast typing
+    // right after Han/Eng never arrives in the previous language.
+    void EnqueueLanguageToggle(TimePoint now) {
+        FlushHoldTimers(now);
+
+        QueueItem item{};
+        item.is_lang_toggle = true;
+        item.release_at = now;
+        queue_.push_back(item);
+    }
+
     // Cancels the tail unsent cancellable tap if it belongs to group_id (with no barrier after it).
     // Returns true if the typo was absorbed locally before hitting the wire!
     bool TryCancelTailInGroup(uint32_t group_id) {
@@ -113,10 +128,14 @@ public:
     }
 
     // Pops the next due wire event(s) at `now`.
-    // Returns true if at least one wire event was popped into `out_events`.
+    // Returns true if at least one wire event (or a language-toggle barrier) was popped.
     // When false and queue is non-empty, `*out_next_wake` is set to the earliest wake time.
-    bool PopDue(TimePoint now, std::vector<KeyWireEvent>* out_events, TimePoint* out_next_wake) {
+    bool PopDue(TimePoint now,
+                std::vector<KeyWireEvent>* out_events,
+                TimePoint* out_next_wake,
+                bool* out_is_lang_toggle = nullptr) {
         if (out_events) out_events->clear();
+        if (out_is_lang_toggle) *out_is_lang_toggle = false;
         if (queue_.empty()) {
             return false;
         }
@@ -142,6 +161,16 @@ public:
         const QueueItem item = front;
         queue_.pop_front();
 
+        if (item.is_lang_toggle) {
+            if (out_is_lang_toggle) *out_is_lang_toggle = true;
+            has_last_sent_ = true;
+            last_sent_time_ = now;
+            last_sent_was_backspace_ = false;
+            last_sent_was_lang_toggle_ = true;
+            ++sent_count_;
+            return true;
+        }
+
         if (out_events) {
             if (item.is_tap) {
                 out_events->push_back(KeyWireEvent{item.keysym, true});
@@ -154,6 +183,7 @@ public:
         has_last_sent_ = true;
         last_sent_time_ = now;
         last_sent_was_backspace_ = (item.keysym == rfb_keysym::kBackSpace);
+        last_sent_was_lang_toggle_ = false;
         ++sent_count_;
         return true;
     }
@@ -169,6 +199,7 @@ private:
     struct QueueItem {
         uint32_t keysym = 0;
         bool is_tap = false;
+        bool is_lang_toggle = false;
         bool down = false;
         uint32_t group_id = 0;
         bool cancellable = false;
@@ -184,6 +215,15 @@ private:
     }
 
     int ComputeSpacingMs(const QueueItem& next) const noexcept {
+        // Give macOS TISSelectInputSource a brief settle window so immediate typing
+        // after Han/Eng never arrives in the previous language.
+        if (last_sent_was_lang_toggle_) {
+            return kLangSwitchGuardMs;
+        }
+        // Language toggle itself fires immediately after preceding keys finish.
+        if (next.is_lang_toggle) {
+            return last_sent_was_backspace_ ? kBackspaceGuardMs : 6;
+        }
         // Modifiers should never stall shortcuts (e.g. Cmd+C, Ctrl+Space).
         if (!next.is_tap && IsModifierKeysym(next.keysym)) {
             return 0;
@@ -205,6 +245,7 @@ private:
     std::deque<QueueItem> queue_;
     bool has_last_sent_ = false;
     bool last_sent_was_backspace_ = false;
+    bool last_sent_was_lang_toggle_ = false;
     TimePoint last_sent_time_{};
     uint64_t cancelled_count_ = 0;
     uint64_t sent_count_ = 0;

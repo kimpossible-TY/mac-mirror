@@ -635,51 +635,70 @@ void TestAdaptiveQualityTransitions() {
     ctrl.CommitAppliedFormat(32, true);
 
     // Wheel scroll must NOT churn SetPixelFormat (stays 32bpp so CopyRect+ZRLE streams smoothly)
-    // and paces multi-step scroll smoothly at 12ms intervals with instant direction reversal.
+    // and paces multi-step scroll smoothly at 6ms intervals with batching on deep backlogs
+    // and instant direction reversal.
     auto tw = t0 + std::chrono::milliseconds(500);
     auto w1 = ctrl.OnWheelInput(tw, 300, 200, 3, 0, 0);
     CHECK_TRUE(w1.has_value());
     CHECK_EQ(w1->dv, 1);
     CHECK_EQ(w1->dh, 0);
     CHECK_TRUE(ctrl.HasPendingWheel());
-    CHECK_EQ(ctrl.PeekDecision(tw + std::chrono::milliseconds(10), 32).target_bpp, 32);
+    CHECK_EQ(ctrl.PeekDecision(tw + std::chrono::milliseconds(4), 32).target_bpp, 32);
 
-    // Before 12ms elapses, FlushPendingWheel waits
-    CHECK_TRUE(!ctrl.FlushPendingWheel(tw + std::chrono::milliseconds(6)).has_value());
-    // At +12ms and +24ms, remaining 2 steps flush one at a time
-    auto w2 = ctrl.FlushPendingWheel(tw + std::chrono::milliseconds(12));
+    // Before 6ms elapses, FlushPendingWheel waits
+    CHECK_TRUE(!ctrl.FlushPendingWheel(tw + std::chrono::milliseconds(3)).has_value());
+    // At +6ms and +12ms, remaining 2 steps flush one at a time
+    auto w2 = ctrl.FlushPendingWheel(tw + std::chrono::milliseconds(6));
     CHECK_TRUE(w2.has_value());
     CHECK_EQ(w2->dv, 1);
-    auto w3 = ctrl.FlushPendingWheel(tw + std::chrono::milliseconds(24));
+    auto w3 = ctrl.FlushPendingWheel(tw + std::chrono::milliseconds(12));
     CHECK_TRUE(w3.has_value());
     CHECK_EQ(w3->dv, 1);
     CHECK_TRUE(!ctrl.HasPendingWheel());
 
-    // Direction reversal cancels queued opposite-direction steps immediately
-    auto w_up = ctrl.OnWheelInput(tw + std::chrono::milliseconds(50), 300, 200, 5, 0, 0);
-    CHECK_TRUE(w_up.has_value());
-    CHECK_EQ(w_up->dv, 1);
-    auto w_rev = ctrl.OnWheelInput(tw + std::chrono::milliseconds(55), 300, 200, -1, 0, 0);
-    CHECK_TRUE(!w_rev.has_value());  // paced inside 12ms window
-    auto w_rev_flush = ctrl.FlushPendingWheel(tw + std::chrono::milliseconds(62));
+    // Deep backlog batches up to kMaxWheelBatchClicks (4) clicks in a single emission
+    auto w_fast = ctrl.OnWheelInput(tw + std::chrono::milliseconds(30), 300, 200, 30, 0, 0);
+    CHECK_TRUE(w_fast.has_value());
+    CHECK_EQ(w_fast->dv, 4);
+    CHECK_TRUE(ctrl.HasPendingWheel());
+
+    // Direction reversal cancels queued opposite-direction backlog (+26) immediately
+    auto w_rev = ctrl.OnWheelInput(tw + std::chrono::milliseconds(33), 300, 200, -1, 0, 0);
+    CHECK_TRUE(!w_rev.has_value());  // paced inside 6ms window
+    auto w_rev_flush = ctrl.FlushPendingWheel(tw + std::chrono::milliseconds(36));
     CHECK_TRUE(w_rev_flush.has_value());
     CHECK_EQ(w_rev_flush->dv, -1);
     CHECK_TRUE(!ctrl.HasPendingWheel());
 
-    // ScrollWheelAccumulator: fine precision touchpad deltas, notched wheels, reversal & idle reset
+    // ScrollWheelAccumulator: fine precision touchpad deltas, 6-step notched wheels,
+    // reversal, idle reset, and native pixel scaling with rapid-spin acceleration.
     ScrollWheelAccumulator acc;
-    CHECK_EQ(acc.Accumulate(20, 1000), 0);
-    CHECK_EQ(acc.Accumulate(20, 1010), 1);    // 40 -> 1 fine step immediately
-    CHECK_EQ(acc.Accumulate(120, 1020), 3);   // standard 120 detent -> 3 fine steps
-    CHECK_EQ(acc.Accumulate(30, 1030), 0);
-    CHECK_EQ(acc.remainder(), 30);
-    // Direction reversal drops +30 remainder instead of eating -40
-    CHECK_EQ(acc.Accumulate(-40, 1040), -1);
+    CHECK_EQ(acc.Accumulate(10, 1000), 0);
+    CHECK_EQ(acc.Accumulate(10, 1010), 1);    // 20 -> 1 fine step immediately
+    CHECK_EQ(acc.Accumulate(120, 1020), 6);   // standard 120 detent -> 6 steps
+    CHECK_EQ(acc.Accumulate(15, 1030), 0);
+    CHECK_EQ(acc.remainder(), 15);
+    // Direction reversal drops +15 remainder instead of eating -20
+    CHECK_EQ(acc.Accumulate(-20, 1040), -1);
     CHECK_EQ(acc.remainder(), 0);
     // Idle gap >= 250ms clears stale remainder
-    CHECK_EQ(acc.Accumulate(30, 1050), 0);
-    CHECK_EQ(acc.Accumulate(20, 1310), 0);
-    CHECK_EQ(acc.remainder(), 20);
+    CHECK_EQ(acc.Accumulate(15, 1050), 0);
+    CHECK_EQ(acc.Accumulate(10, 1310), 0);
+    CHECK_EQ(acc.remainder(), 10);
+
+    // Pixel scroll mode for mac-mirror-helper direct CGEvent injection
+    acc.Reset();
+    const int px_single = acc.AccumulatePixels(-120, 2000);
+    CHECK_EQ(px_single, -84);
+    const int px_fast1 = acc.AccumulatePixels(-120, 2040);
+    const int px_fast2 = acc.AccumulatePixels(-120, 2080);
+    CHECK_TRUE(px_fast1 < px_single);  // accelerates during rapid spin
+    CHECK_TRUE(px_fast2 < px_fast1);
+    // Direction reversal resets burst acceleration back to 1.0x
+    CHECK_EQ(acc.AccumulatePixels(120, 2110), 84);
+    // Precision touchpad fine delta maps cleanly without dropping
+    acc.Reset();
+    CHECK_EQ(acc.AccumulatePixels(12, 3000), 8);
 
     // Explicit Sharp / Turbo overrides
     ctrl.SetQualityMode(QualityMode::Turbo, tw + std::chrono::milliseconds(300));
@@ -1105,6 +1124,7 @@ void TestKeyMapClipboardAndCliOptions() {
 
     // 3. VK_HANGUL (0x15) sends atomic Control_L + Space regardless of Ctrl<->Cmd swap
     auto han_down = km.ProcessKeyDown(win_vk::kHangul, 0xF2, false, false, false, no_mods, 0, 2000);
+    CHECK_TRUE(km.last_key_down_toggled_lang());
     CHECK_EQ(han_down.size(), static_cast<size_t>(4));
     CHECK_EQ(han_down[0].keysym, rfb_keysym::kControlL);
     CHECK_TRUE(han_down[0].down);
@@ -2238,6 +2258,32 @@ void TestMagicTypingOverlayAndKeyQueue() {
         CHECK_TRUE(!q.TryCancelTailInGroup(10));
         CHECK_TRUE(q.PopDue(t0 + std::chrono::milliseconds(102), &out, &wake));
         CHECK_EQ(out[0].keysym, static_cast<uint32_t>('x'));
+        CHECK_TRUE(q.PopDue(t0 + std::chrono::milliseconds(112), &out, &wake));
+        CHECK_EQ(out[0].keysym, rfb_keysym::kReturn);
+
+        // Language toggle barrier flushes preceding held key, fires in FIFO order,
+        // and enforces kLangSwitchGuardMs (30ms) before the following keystroke.
+        q.EnqueueTap('y', 11, true, 50, t0 + std::chrono::milliseconds(200));
+        q.EnqueueLanguageToggle(t0 + std::chrono::milliseconds(202));
+        q.EnqueueTap('z', 12, false, 0, t0 + std::chrono::milliseconds(204));
+        CHECK_TRUE(!q.TryCancelTailInGroup(11));
+
+        bool is_lang = false;
+        CHECK_TRUE(q.PopDue(t0 + std::chrono::milliseconds(202), &out, &wake, &is_lang));
+        CHECK_TRUE(!is_lang);
+        CHECK_EQ(out[0].keysym, static_cast<uint32_t>('y'));
+
+        // Language toggle fires after short 6ms spacing
+        CHECK_TRUE(!q.PopDue(t0 + std::chrono::milliseconds(205), &out, &wake, &is_lang));
+        CHECK_TRUE(q.PopDue(t0 + std::chrono::milliseconds(208), &out, &wake, &is_lang));
+        CHECK_TRUE(is_lang);
+        CHECK_TRUE(out.empty());
+
+        // Following keystroke 'z' waits kLangSwitchGuardMs (30ms) so macOS finishes switching first
+        CHECK_TRUE(!q.PopDue(t0 + std::chrono::milliseconds(230), &out, &wake, &is_lang));
+        CHECK_TRUE(q.PopDue(t0 + std::chrono::milliseconds(238), &out, &wake, &is_lang));
+        CHECK_TRUE(!is_lang);
+        CHECK_EQ(out[0].keysym, static_cast<uint32_t>('z'));
     }
 
     // 3. Helper NDJSON parser & I-beam / Blinking Caret / Framebuffer Style Sampler

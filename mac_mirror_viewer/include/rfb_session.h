@@ -259,6 +259,18 @@ public:
         SendKeyEvent(keysym, true);
         SendKeyEvent(keysym, false);
     }
+    // Enqueues a FIFO-ordered macOS input-source toggle. If `fast_toggle_fn` is provided
+    // and returns true (e.g., via mac-mirror-helper direct TISSelectInputSource), bypasses
+    // slow RFB Control+Space while preserving FIFO ordering and post-switch pacing guard.
+    virtual void EnqueueLanguageToggle(std::function<bool()> fast_toggle_fn = nullptr) {
+        if (fast_toggle_fn && fast_toggle_fn()) {
+            return;
+        }
+        SendKeyEvent(rfb_keysym::kControlL, true);
+        SendKeyEvent(0x0020u, true);
+        SendKeyEvent(0x0020u, false);
+        SendKeyEvent(rfb_keysym::kControlL, false);
+    }
     virtual bool TryCancelPendingKeyInGroup(uint32_t group_id) {
         (void)group_id;
         return false;

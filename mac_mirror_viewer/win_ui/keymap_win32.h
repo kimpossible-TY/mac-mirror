@@ -177,6 +177,7 @@ public:
         }
     }
 
+    bool last_key_down_toggled_lang() const noexcept { return last_key_down_toggled_lang_; }
     bool last_key_up_toggled_lang() const noexcept { return last_key_up_toggled_lang_; }
 
     std::vector<KeyEventStep> ProcessKeyDown(uint32_t vk,
@@ -188,6 +189,7 @@ public:
                                              uint32_t unicode_ascii,
                                              uint64_t now_ms) {
         std::vector<KeyEventStep> out;
+        last_key_down_toggled_lang_ = false;
         const bool is_right_alt = IsRightAltKey(vk, extended);
         if (!is_right_alt) {
             right_alt_tap_candidate_ = false;
@@ -197,7 +199,11 @@ public:
         // input-source switch (ignore auto-repeat; Windows often omits WM_KEYUP).
         if (vk == win_vk::kHangul) {
             if (!is_repeat && !mods.shift && !mods.ctrl && !mods.alt && !mods.win) {
+                const size_t before = out.size();
                 EmitInputSourceToggle(&out, now_ms);
+                if (out.size() > before) {
+                    last_key_down_toggled_lang_ = true;
+                }
             }
             return out;
         }
@@ -281,6 +287,7 @@ public:
 
     std::vector<KeyEventStep> ReleaseAllEvents() {
         right_alt_tap_candidate_ = false;
+        last_key_down_toggled_lang_ = false;
         last_key_up_toggled_lang_ = false;
         ordered_tap_scans_.clear();
         std::vector<KeyEventStep> out;
@@ -454,6 +461,7 @@ private:
     uint64_t right_alt_down_ms_ = 0;
     bool has_last_lang_toggle_ = false;
     uint64_t last_lang_toggle_ms_ = 0;
+    bool last_key_down_toggled_lang_ = false;
     bool last_key_up_toggled_lang_ = false;
     std::unordered_map<uint16_t, uint32_t> active_by_scan_;
     std::unordered_set<uint16_t> ordered_tap_scans_;
@@ -485,7 +493,8 @@ public:
                                 uint32_t fb_stride,
                                 WPARAM vk_param,
                                 LPARAM lparam,
-                                uint64_t now_ms) {
+                                uint64_t now_ms,
+                                std::function<bool()> fast_lang_toggle = nullptr) {
         if (!session) return false;
         const uint32_t vk = static_cast<uint32_t>(vk_param);
         const uint32_t scancode = (static_cast<uint32_t>(lparam) >> 16) & 0xFFu;
@@ -543,6 +552,10 @@ public:
 
         auto steps = engine_.ProcessKeyDown(
             vk, scancode, extended, is_repeat, is_right_shift, mods, ascii, now_ms);
+        if (engine_.last_key_down_toggled_lang()) {
+            session->EnqueueLanguageToggle(std::move(fast_lang_toggle));
+            return overlay_dirty;
+        }
         for (const auto& step : steps) {
             session->SendKeyEvent(step.keysym, step.down);
         }
@@ -553,7 +566,8 @@ public:
                      WPARAM vk_param,
                      LPARAM lparam,
                      uint64_t now_ms,
-                     MagicTextOverlayEngine* magic = nullptr) {
+                     MagicTextOverlayEngine* magic = nullptr,
+                     std::function<bool()> fast_lang_toggle = nullptr) {
         if (!session) return;
         const uint32_t vk = static_cast<uint32_t>(vk_param);
         const uint32_t scancode = (static_cast<uint32_t>(lparam) >> 16) & 0xFFu;
@@ -564,11 +578,20 @@ public:
         const uint32_t ascii = ResolveUnicodeAscii(vk, scancode, mods);
 
         auto steps = engine_.ProcessKeyUp(vk, scancode, extended, is_right_shift, mods, ascii, now_ms);
+        if (engine_.last_key_up_toggled_lang()) {
+            // Release Right Alt cleanly first, then execute FIFO-ordered fast language toggle
+            // (or cleanly spaced RFB Control+Space fallback if helper is unavailable).
+            if (!steps.empty() && steps[0].keysym == rfb_keysym::kAltR && !steps[0].down) {
+                session->SendKeyEvent(steps[0].keysym, false);
+            }
+            session->EnqueueLanguageToggle(std::move(fast_lang_toggle));
+            if (magic) {
+                magic->ToggleLanguageLocal();
+            }
+            return;
+        }
         for (const auto& step : steps) {
             session->SendKeyEvent(step.keysym, step.down);
-        }
-        if (magic && engine_.last_key_up_toggled_lang()) {
-            magic->ToggleLanguageLocal();
         }
     }
 

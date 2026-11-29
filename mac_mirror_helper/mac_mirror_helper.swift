@@ -120,6 +120,8 @@ struct TextContextSnapshot: Equatable {
 final class AccessibilityInspector {
     private let systemWide = AXUIElementCreateSystemWide()
     private var enabledManualAxPids: Set<pid_t> = []
+    private var lastKoreanSourceID: String? = nil
+    private var lastAsciiSourceID: String? = nil
     private let editableRoles: Set<String> = [
         "AXTextField",
         "AXTextArea",
@@ -364,26 +366,135 @@ final class AccessibilityInspector {
         return snap
     }
 
+    private func inputSourceID(_ src: TISInputSource) -> String {
+        guard let ptr = TISGetInputSourceProperty(src, kTISPropertyInputSourceID) else {
+            return ""
+        }
+        return Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
+    }
+
+    private func inputSourceType(_ src: TISInputSource) -> String {
+        guard let ptr = TISGetInputSourceProperty(src, kTISPropertyInputSourceType) else {
+            return ""
+        }
+        return Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
+    }
+
+    private func inputSourceLanguages(_ src: TISInputSource) -> [String] {
+        guard let ptr = TISGetInputSourceProperty(src, kTISPropertyInputSourceLanguages) else {
+            return []
+        }
+        return (Unmanaged<CFArray>.fromOpaque(ptr).takeUnretainedValue() as? [String]) ?? []
+    }
+
+    private func isKoreanSource(_ src: TISInputSource) -> Bool {
+        let sid = inputSourceID(src)
+        let lower = sid.lowercased()
+        if lower.hasSuffix(".system") {
+            return false
+        }
+        if lower.contains("korean") || lower.contains("hangul") || lower.contains("2set") ||
+            lower.contains(".han2") || lower.contains(".han3") {
+            return true
+        }
+        for lang in inputSourceLanguages(src) {
+            if lang.lowercased().hasPrefix("ko") {
+                return true
+            }
+        }
+        return false
+    }
+
     private func queryInputLanguage() -> String {
+        // Pump CFRunLoop briefly so Carbon TIS refreshes cached current input source.
+        CFRunLoopRunInMode(.defaultMode, 0.0, false)
         guard let srcRef = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
             return "en"
         }
-        if let idPtr = TISGetInputSourceProperty(srcRef, kTISPropertyInputSourceID) {
-            let sourceID = Unmanaged<CFString>.fromOpaque(idPtr).takeUnretainedValue() as String
-            let lower = sourceID.lowercased()
-            if lower.contains("korean") || lower.contains("hangul") || lower.contains("2set") {
-                return "ko"
-            }
+        let sid = inputSourceID(srcRef)
+        if isKoreanSource(srcRef) {
+            if !sid.isEmpty { lastKoreanSourceID = sid }
+            return "ko"
         }
-        if let langsPtr = TISGetInputSourceProperty(srcRef, kTISPropertyInputSourceLanguages) {
-            let langs = Unmanaged<CFArray>.fromOpaque(langsPtr).takeUnretainedValue() as NSArray
-            for item in langs {
-                if let s = item as? String, s.lowercased().hasPrefix("ko") {
-                    return "ko"
-                }
-            }
+        if !sid.isEmpty && !sid.lowercased().hasSuffix(".system") {
+            lastAsciiSourceID = sid
         }
         return "en"
+    }
+
+    private func listSelectableKeyboardSources() -> [TISInputSource] {
+        guard let catKey = kTISPropertyInputSourceCategory,
+              let catVal = kTISCategoryKeyboardInputSource,
+              let selKey = kTISPropertyInputSourceIsSelectCapable,
+              let enKey = kTISPropertyInputSourceIsEnabled else {
+            return []
+        }
+        let filter: [CFString: Any] = [
+            catKey: catVal,
+            selKey: kCFBooleanTrue as Any,
+            enKey: kCFBooleanTrue as Any,
+        ]
+        guard let list = TISCreateInputSourceList(filter as CFDictionary, false)?
+            .takeRetainedValue() as? [TISInputSource] else {
+            return []
+        }
+        return list
+    }
+
+    // Directly switches macOS input source via Carbon TISSelectInputSource (~10-25ms),
+    // bypassing screensharingd CGEvent injection and AppleSymbolicHotKeys Control+Space
+    // switcher HUD latency (~300-1000ms+).
+    @discardableResult
+    func toggleInputLanguage() -> String {
+        let currentlyKorean = (queryInputLanguage() == "ko")
+        let sources = listSelectableKeyboardSources()
+        let layoutType = (kTISTypeKeyboardLayout as String?) ?? "TISTypeKeyboardLayout"
+
+        var target: TISInputSource? = nil
+        if currentlyKorean {
+            if let preferredId = lastAsciiSourceID {
+                target = sources.first { inputSourceID($0) == preferredId }
+            }
+            if target == nil,
+               let asciiLayout = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue() {
+                let aid = inputSourceID(asciiLayout)
+                if !aid.isEmpty && !isKoreanSource(asciiLayout) {
+                    target = asciiLayout
+                }
+            }
+            if target == nil {
+                target = sources.first { src in
+                    !isKoreanSource(src) &&
+                        inputSourceType(src) == layoutType &&
+                        !inputSourceID(src).lowercased().hasSuffix(".system")
+                }
+            }
+            if target == nil {
+                target = sources.first { src in
+                    !isKoreanSource(src) && !inputSourceID(src).lowercased().hasSuffix(".system")
+                }
+            }
+        } else {
+            if let preferredId = lastKoreanSourceID {
+                target = sources.first { inputSourceID($0) == preferredId }
+            }
+            if target == nil {
+                target = sources.first { src in
+                    let lower = inputSourceID(src).lowercased()
+                    return isKoreanSource(src) &&
+                        (lower.contains("2set") || lower.contains("han2") || lower.contains("korean"))
+                }
+            }
+            if target == nil {
+                target = sources.first { isKoreanSource($0) }
+            }
+        }
+
+        if let dst = target {
+            _ = TISSelectInputSource(dst)
+            CFRunLoopRunInMode(.defaultMode, 0.002, false)
+        }
+        return queryInputLanguage()
     }
 
     private func copyStringAttr(_ el: AXUIElement, _ attr: String) -> String? {
@@ -621,8 +732,60 @@ if !AXIsProcessTrusted() {
 fputs("mac-mirror-helper listening on \(bindHost):\(port) (Tailscale/LAN/localhost)\n", stderr)
 
 var clients: [Int32] = []
+var clientReadBuffers: [Int32: String] = [:]
 var lastSnap: TextContextSnapshot? = nil
 var lastHeartbeat = Date()
+
+func extractJsonInt(_ line: String, key: String) -> Int? {
+    let needle = "\"\(key)\":"
+    guard let range = line.range(of: needle) else { return nil }
+    var idx = range.upperBound
+    while idx < line.endIndex && (line[idx] == " " || line[idx] == "\t") {
+        idx = line.index(after: idx)
+    }
+    var numStr = ""
+    if idx < line.endIndex && (line[idx] == "-" || line[idx] == "+") {
+        numStr.append(line[idx])
+        idx = line.index(after: idx)
+    }
+    while idx < line.endIndex && line[idx].isNumber {
+        numStr.append(line[idx])
+        idx = line.index(after: idx)
+    }
+    return Int(numStr)
+}
+
+func injectPixelScroll(dy: Int, dx: Int) {
+    let clampedDy = max(-1200, min(1200, dy))
+    let clampedDx = max(-1200, min(1200, dx))
+    if clampedDy == 0 && clampedDx == 0 {
+        return
+    }
+    if let ev = CGEvent(
+        scrollWheelEvent2Source: nil,
+        units: .pixel,
+        wheelCount: 2,
+        wheel1: Int32(clampedDy),
+        wheel2: Int32(clampedDx),
+        wheel3: 0
+    ) {
+        ev.post(tap: .cghidEventTap)
+    }
+}
+
+func handleClientCommandLine(_ line: String, inspector: AccessibilityInspector) -> Bool {
+    if line.contains("\"toggle_lang\"") {
+        _ = inspector.toggleInputLanguage()
+        return true
+    }
+    if line.contains("\"scroll\"") {
+        let dy = extractJsonInt(line, key: "dy") ?? 0
+        let dx = extractJsonInt(line, key: "dx") ?? 0
+        injectPixelScroll(dy: dy, dx: dx)
+        return false
+    }
+    return false
+}
 
 while true {
     while true {
@@ -648,6 +811,7 @@ while true {
             _ = fcntl(cfd, F_SETFL, cflags | O_NONBLOCK)
         }
         clients.append(cfd)
+        clientReadBuffers[cfd] = ""
 
         let snap = inspector.captureSnapshot()
         lastSnap = snap
@@ -655,6 +819,7 @@ while true {
         let payload = Array(snap.toJsonLine().utf8)
         if !sendAllNonBlocking(fd: cfd, bytes: payload) {
             Darwin.close(cfd)
+            clientReadBuffers.removeValue(forKey: cfd)
             clients.removeLast()
         }
     }
@@ -665,13 +830,51 @@ while true {
         continue
     }
 
+    // Drain any incoming commands (e.g. {"cmd":"toggle_lang"}\n) non-blockingly and detect disconnects.
     var aliveClients: [Int32] = []
     aliveClients.reserveCapacity(clients.count)
+    var commandTriggered = false
+    var readBuf = [UInt8](repeating: 0, count: 1024)
+
     for cfd in clients {
-        var dummy: UInt8 = 0
-        let n = Darwin.recv(cfd, &dummy, 1, MSG_PEEK | MSG_DONTWAIT)
-        if n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        var closed = false
+        while true {
+            let n = Darwin.recv(cfd, &readBuf, readBuf.count, MSG_DONTWAIT)
+            if n > 0 {
+                var acc = clientReadBuffers[cfd] ?? ""
+                if let chunk = String(bytes: readBuf[0..<n], encoding: .utf8) {
+                    acc.append(chunk)
+                    while let nl = acc.firstIndex(of: "\n") {
+                        let line = String(acc[..<nl]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        acc.removeSubrange(...nl)
+                        if !line.isEmpty && handleClientCommandLine(line, inspector: inspector) {
+                            commandTriggered = true
+                        }
+                    }
+                    if acc.count > 4096 {
+                        acc.removeAll(keepingCapacity: true)
+                    }
+                }
+                clientReadBuffers[cfd] = acc
+                if n < readBuf.count {
+                    break
+                }
+            } else if n == 0 {
+                closed = true
+                break
+            } else {
+                if errno == EINTR {
+                    continue
+                }
+                if errno != EAGAIN && errno != EWOULDBLOCK {
+                    closed = true
+                }
+                break
+            }
+        }
+        if closed {
             Darwin.close(cfd)
+            clientReadBuffers.removeValue(forKey: cfd)
         } else {
             aliveClients.append(cfd)
         }
@@ -685,7 +888,7 @@ while true {
 
     let snap = inspector.captureSnapshot()
     let now = Date()
-    let changed = (lastSnap != snap)
+    let changed = commandTriggered || (lastSnap != snap)
     let heartbeatDue = now.timeIntervalSince(lastHeartbeat) >= 1.0
 
     if changed || heartbeatDue {
@@ -699,10 +902,24 @@ while true {
                 nextAlive.append(cfd)
             } else {
                 Darwin.close(cfd)
+                clientReadBuffers.removeValue(forKey: cfd)
             }
         }
         clients = nextAlive
     }
 
-    usleep(30_000)
+    if clients.isEmpty {
+        lastSnap = nil
+        continue
+    }
+
+    // Wait up to 30ms for AX/language polling, but wake up IMMEDIATELY (<0.1ms)
+    // whenever any connected viewer sends a command (e.g. toggle_lang) or a new client connects.
+    var pfds: [pollfd] = []
+    pfds.reserveCapacity(1 + clients.count)
+    pfds.append(pollfd(fd: listenFd, events: Int16(POLLIN), revents: 0))
+    for cfd in clients {
+        pfds.append(pollfd(fd: cfd, events: Int16(POLLIN), revents: 0))
+    }
+    _ = Darwin.poll(&pfds, nfds_t(pfds.count), 30)
 }
