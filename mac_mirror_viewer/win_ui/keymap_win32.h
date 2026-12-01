@@ -118,10 +118,11 @@ public:
 
     bool IsRemotePasteShortcut(uint32_t vk, const KeyModifierState& mods) const noexcept {
         if (vk != 'V') return false;
+        const bool alt_ok = !mods.alt || mods.shift;
         if (swap_ctrl_cmd_) {
-            return mods.ctrl && !mods.alt && !mods.win;
+            return mods.ctrl && alt_ok && !mods.win;
         }
-        return mods.win && !mods.ctrl && !mods.alt;
+        return mods.win && alt_ok && !mods.ctrl;
     }
 
     static bool IsModifierOnlyKey(uint32_t vk) noexcept {
@@ -339,7 +340,7 @@ private:
 
     uint32_t ResolveControlKeysym(bool right) const noexcept {
         if (swap_ctrl_cmd_) {
-            return right ? rfb_keysym::kMetaR : rfb_keysym::kMetaL;
+            return right ? rfb_keysym::kSuperR : rfb_keysym::kSuperL;
         }
         return right ? rfb_keysym::kControlR : rfb_keysym::kControlL;
     }
@@ -348,7 +349,7 @@ private:
         if (swap_ctrl_cmd_) {
             return right ? rfb_keysym::kControlR : rfb_keysym::kControlL;
         }
-        return right ? rfb_keysym::kMetaR : rfb_keysym::kMetaL;
+        return right ? rfb_keysym::kSuperR : rfb_keysym::kSuperL;
     }
 
     uint32_t ResolveKeysym(uint32_t vk,

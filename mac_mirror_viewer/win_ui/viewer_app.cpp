@@ -444,30 +444,43 @@ void ViewerApp::PersistUiPrefs() {
     SaveUiPrefsToDisk(options_.prefs);
 }
 
-void ViewerApp::SyncLocalClipboardToRemote(bool force) {
+bool ViewerApp::SyncLocalClipboardToRemote(bool force) {
     if (!hwnd_ || !session_ || show_modal_ || session_->GetState() != SessionState::Connected) {
-        return;
+        return false;
     }
 
     const DWORD seq = GetClipboardSequenceNumber();
     if (has_written_remote_clipboard_ && seq == last_written_clipboard_seq_) {
         last_observed_clipboard_seq_ = seq;
-        return;
+        pending_local_clipboard_retries_ = 0;
+        pending_local_clipboard_force_ = false;
+        return false;
     }
     if (!force && seq == last_observed_clipboard_seq_) {
-        return;
+        pending_local_clipboard_retries_ = 0;
+        pending_local_clipboard_force_ = false;
+        return false;
     }
     if (has_modal_pasted_clipboard_ && seq == modal_pasted_clipboard_seq_) {
         last_observed_clipboard_seq_ = seq;
-        return;
+        pending_local_clipboard_retries_ = 0;
+        pending_local_clipboard_force_ = false;
+        return false;
     }
 
     if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) {
         last_observed_clipboard_seq_ = seq;
-        return;
+        pending_local_clipboard_retries_ = 0;
+        pending_local_clipboard_force_ = false;
+        return false;
     }
     if (!OpenClipboard(hwnd_)) {
-        return;
+        if (pending_local_clipboard_retries_ == 0) {
+            pending_local_clipboard_retries_ = 5;
+        }
+        pending_local_clipboard_force_ = pending_local_clipboard_force_ || force;
+        next_local_clipboard_retry_ms_ = NowMs() + 50u;
+        return false;
     }
 
     std::wstring wide_text;
@@ -483,17 +496,19 @@ void ViewerApp::SyncLocalClipboardToRemote(bool force) {
     }
     CloseClipboard();
 
+    pending_local_clipboard_retries_ = 0;
+    pending_local_clipboard_force_ = false;
     last_observed_clipboard_seq_ = seq;
     if (wide_text.empty()) {
-        return;
+        return false;
     }
 
     std::string utf8 = NormalizeLineEndingsToLf(WideToUtf8String(wide_text));
     if (utf8.empty() || utf8.size() > 1024u * 1024u) {
-        return;
+        return false;
     }
     if (!force && utf8 == last_synced_clipboard_utf8_) {
-        return;
+        return false;
     }
 
     last_synced_clipboard_utf8_ = utf8;
@@ -503,6 +518,7 @@ void ViewerApp::SyncLocalClipboardToRemote(bool force) {
     if (!helper_client_.SendClipboardUtf8(utf8)) {
         session_->SendClientCutText(utf8);
     }
+    return true;
 }
 
 bool ViewerApp::TryWriteWindowsClipboardText(const std::wstring& wide_text) {
@@ -1555,7 +1571,10 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
                     renderer_.NotifyScrollInput(NowMs());
                 }
                 if (key_mapper_.IsRemotePasteShortcut(wparam)) {
-                    SyncLocalClipboardToRemote(false);
+                    const bool just_synced = SyncLocalClipboardToRemote(false);
+                    if (just_synced && helper_client_.IsConnected()) {
+                        session_->EnqueueSyncDelay(40u);
+                    }
                 }
                 if (key_mapper_.HandleKeyDownWithMagic(session_.get(),
                                                        &magic_overlay_,
@@ -1667,6 +1686,19 @@ void ViewerApp::UpdateAnimationsAndTimers(uint64_t now_ms) {
     // Retry deferred Mac -> Windows clipboard write if OpenClipboard was momentarily locked.
     if (pending_clipboard_retries_ > 0 && now_ms >= next_clipboard_retry_ms_) {
         ApplyPendingServerClipboard();
+    }
+    // Retry deferred Windows -> Mac clipboard read if OpenClipboard was momentarily locked.
+    if (pending_local_clipboard_retries_ > 0 && now_ms >= next_local_clipboard_retry_ms_) {
+        const int remaining = pending_local_clipboard_retries_ - 1;
+        const bool force = pending_local_clipboard_force_;
+        SyncLocalClipboardToRemote(force);
+        if (pending_local_clipboard_retries_ > 0) {
+            pending_local_clipboard_retries_ = remaining;
+            next_local_clipboard_retry_ms_ = (remaining > 0) ? (now_ms + 50u) : 0u;
+            if (remaining == 0) {
+                pending_local_clipboard_force_ = false;
+            }
+        }
     }
 
     // Check if new RFB frame arrived
@@ -1876,7 +1908,7 @@ int ViewerApp::Run(HINSTANCE hinstance) {
         DWORD wait_ms = 200;
         if (animating) {
             wait_ms = (scroll_animating || fg_animating) ? 8 : 14;
-        } else if (pending_clipboard_retries_ > 0) {
+        } else if (pending_clipboard_retries_ > 0 || pending_local_clipboard_retries_ > 0) {
             wait_ms = 50;
         } else if (!show_modal_ && hud_wanted_) {
             wait_ms = 60;

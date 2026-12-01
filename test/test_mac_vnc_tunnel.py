@@ -826,7 +826,7 @@ class BootstrapScriptContractTests(unittest.TestCase):
         self.assertFalse(raw_bytes.startswith(b"\xef\xbb\xbf"), "UTF-8 BOM breaks irm | iex")
         script = raw_bytes.decode("utf-8")
         self.assertIn("mac-mirror-viewer.exe", script)
-        self.assertIn("https://github.com/kimpossible-TY/mac-mirror/releases/download/", script)
+        self.assertIn("https://github.com/kimpossible-TY/mac-mirror/releases/latest/download/mac-mirror-viewer.exe", script)
         self.assertIn("https://raw.githubusercontent.com/kimpossible-TY/mac-mirror/main/mac_vnc_tunnel.py", script)
         self.assertIn("function Install-MacMirrorViewer", script)
         self.assertIn("function Install-TailscaleUserspace", script)

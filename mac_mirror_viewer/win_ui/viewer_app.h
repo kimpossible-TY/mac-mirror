@@ -60,7 +60,7 @@ private:
     void ToggleSwapCtrlCmd();
     void PersistUiPrefs();
 
-    void SyncLocalClipboardToRemote(bool force);
+    bool SyncLocalClipboardToRemote(bool force);
     void ApplyPendingServerClipboard();
     bool TryWriteWindowsClipboardText(const std::wstring& wide_text);
     void ClearRemoteClipboardOnExit();
@@ -180,6 +180,9 @@ private:
     bool has_pending_server_clipboard_ = false;
     int pending_clipboard_retries_ = 0;
     uint64_t next_clipboard_retry_ms_ = 0;
+    int pending_local_clipboard_retries_ = 0;
+    uint64_t next_local_clipboard_retry_ms_ = 0;
+    bool pending_local_clipboard_force_ = false;
     std::string last_synced_clipboard_utf8_;
     DWORD last_observed_clipboard_seq_ = 0;
     DWORD last_written_clipboard_seq_ = 0;

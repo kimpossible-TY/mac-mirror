@@ -283,6 +283,17 @@ public:
         return key_queue_.TryCancelTailInGroup(group_id);
     }
 
+    void EnqueueSyncDelay(uint32_t delay_ms) override {
+        if (config_.view_only || GetState() != SessionState::Connected || delay_ms == 0) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(key_mutex_);
+            key_queue_.EnqueueBarrierDelay(delay_ms, RfbKeyQueue::Clock::now());
+        }
+        key_cv_.notify_one();
+    }
+
     void FlushPendingKeys() override {
         {
             std::lock_guard<std::mutex> lock(key_mutex_);

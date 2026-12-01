@@ -1112,22 +1112,28 @@ void TestKeyMapClipboardAndCliOptions() {
     KeyModifierState alt_mods{};
     alt_mods.alt = true;
 
-    // 1. Default Ctrl <-> Command swap ON
+    // 1. Default Ctrl <-> Command swap ON (macOS screensharingd maps Super_L/R to Command)
     auto ctrl_down = km.ProcessKeyDown(win_vk::kControl, 0x1D, false, false, false, ctrl_mods, 0, 1000);
     CHECK_EQ(ctrl_down.size(), static_cast<size_t>(1));
-    CHECK_EQ(ctrl_down[0].keysym, rfb_keysym::kMetaL);
+    CHECK_EQ(ctrl_down[0].keysym, rfb_keysym::kSuperL);
     CHECK_TRUE(ctrl_down[0].down);
     CHECK_TRUE(km.IsRemotePasteShortcut('V', ctrl_mods));
     CHECK_TRUE(!km.IsRemotePasteShortcut('V', win_mods));
 
-    // Toggling swap_ctrl_cmd mid-hold must still release the exact keysym pressed (kMetaL)
+    KeyModifierState ctrl_shift_alt_mods{};
+    ctrl_shift_alt_mods.ctrl = true;
+    ctrl_shift_alt_mods.shift = true;
+    ctrl_shift_alt_mods.alt = true;
+    CHECK_TRUE(km.IsRemotePasteShortcut('V', ctrl_shift_alt_mods));
+
+    // Toggling swap_ctrl_cmd mid-hold must still release the exact keysym pressed (kSuperL)
     km.SetSwapCtrlCmd(false);
     auto ctrl_up = km.ProcessKeyUp(win_vk::kControl, 0x1D, false, false, no_mods, 0, 1050);
     CHECK_EQ(ctrl_up.size(), static_cast<size_t>(1));
-    CHECK_EQ(ctrl_up[0].keysym, rfb_keysym::kMetaL);
+    CHECK_EQ(ctrl_up[0].keysym, rfb_keysym::kSuperL);
     CHECK_TRUE(!ctrl_up[0].down);
 
-    // 2. Swap OFF: Ctrl -> ControlL, Win -> MetaL
+    // 2. Swap OFF: Ctrl -> ControlL, Win -> SuperL
     auto raw_ctrl = km.ProcessKeyDown(win_vk::kControl, 0x1D, false, false, false, ctrl_mods, 0, 1100);
     CHECK_EQ(raw_ctrl.size(), static_cast<size_t>(1));
     CHECK_EQ(raw_ctrl[0].keysym, rfb_keysym::kControlL);
@@ -1135,16 +1141,47 @@ void TestKeyMapClipboardAndCliOptions() {
 
     auto raw_win = km.ProcessKeyDown(win_vk::kLWin, 0x5B, true, false, false, win_mods, 0, 1130);
     CHECK_EQ(raw_win.size(), static_cast<size_t>(1));
-    CHECK_EQ(raw_win[0].keysym, rfb_keysym::kMetaL);
+    CHECK_EQ(raw_win[0].keysym, rfb_keysym::kSuperL);
     CHECK_TRUE(km.IsRemotePasteShortcut('V', win_mods));
     CHECK_TRUE(!km.IsRemotePasteShortcut('V', ctrl_mods));
     km.ProcessKeyUp(win_vk::kLWin, 0x5B, true, false, no_mods, 0, 1150);
 
     km.SetSwapCtrlCmd(true);
+    auto rctrl_down = km.ProcessKeyDown(win_vk::kControl, 0x1D, true, false, false, ctrl_mods, 0, 1155);
+    CHECK_EQ(rctrl_down.size(), static_cast<size_t>(1));
+    CHECK_EQ(rctrl_down[0].keysym, rfb_keysym::kSuperR);
+    km.ProcessKeyUp(win_vk::kControl, 0x1D, true, false, no_mods, 0, 1158);
+
     auto swapped_win = km.ProcessKeyDown(win_vk::kLWin, 0x5B, true, false, false, win_mods, 0, 1160);
     CHECK_EQ(swapped_win.size(), static_cast<size_t>(1));
     CHECK_EQ(swapped_win[0].keysym, rfb_keysym::kControlL);
     km.ProcessKeyUp(win_vk::kLWin, 0x5B, true, false, no_mods, 0, 1170);
+
+    // 2b. RfbKeyQueue::EnqueueBarrierDelay keeps paste keystrokes behind side-channel clipboard sync
+    {
+        RfbKeyQueue kq;
+        const auto t0 = RfbKeyQueue::Clock::now();
+        kq.EnqueueRaw(rfb_keysym::kSuperL, true, t0);
+        std::vector<KeyWireEvent> ev;
+        RfbKeyQueue::TimePoint wake{};
+        CHECK_TRUE(kq.PopDue(t0, &ev, &wake));
+        CHECK_EQ(ev.size(), static_cast<size_t>(1));
+        CHECK_EQ(ev[0].keysym, rfb_keysym::kSuperL);
+
+        kq.EnqueueBarrierDelay(40u, t0);
+        kq.EnqueueRaw('v', true, t0 + std::chrono::milliseconds(1));
+        kq.EnqueueRaw('v', false, t0 + std::chrono::milliseconds(10));
+        kq.EnqueueRaw(rfb_keysym::kSuperL, false, t0 + std::chrono::milliseconds(12));
+
+        // Must remain held before 40ms even after subsequent EnqueueRaw / FlushHoldTimers
+        CHECK_TRUE(!kq.PopDue(t0 + std::chrono::milliseconds(20), &ev, &wake));
+        CHECK_TRUE(kq.PopDue(t0 + std::chrono::milliseconds(40), &ev, &wake));
+        CHECK_TRUE(ev.empty());  // barrier consumed
+        CHECK_TRUE(kq.PopDue(t0 + std::chrono::milliseconds(40), &ev, &wake));
+        CHECK_EQ(ev.size(), static_cast<size_t>(1));
+        CHECK_EQ(ev[0].keysym, static_cast<uint32_t>('v'));
+        CHECK_TRUE(ev[0].down);
+    }
 
     // 3. VK_HANGUL (0x15) sends atomic Control_L + Space regardless of Ctrl<->Cmd swap
     auto han_down = km.ProcessKeyDown(win_vk::kHangul, 0xF2, false, false, false, no_mods, 0, 2000);

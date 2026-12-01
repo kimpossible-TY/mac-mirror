@@ -93,12 +93,12 @@ constexpr uint32_t kShiftR    = 0xFFE2;
 constexpr uint32_t kControlL  = 0xFFE3;
 constexpr uint32_t kControlR  = 0xFFE4;
 constexpr uint32_t kCapsLock  = 0xFFE5;
-constexpr uint32_t kMetaL     = 0xFFE7;  // macOS Command (Left)
-constexpr uint32_t kMetaR     = 0xFFE8;  // macOS Command (Right)
+constexpr uint32_t kMetaL     = 0xFFE7;  // X11 Meta (Left)
+constexpr uint32_t kMetaR     = 0xFFE8;  // X11 Meta (Right)
 constexpr uint32_t kAltL      = 0xFFE9;  // macOS Option (Left)
 constexpr uint32_t kAltR      = 0xFFEA;  // macOS Option (Right)
-constexpr uint32_t kSuperL    = 0xFFEB;
-constexpr uint32_t kSuperR    = 0xFFEC;
+constexpr uint32_t kSuperL    = 0xFFEB;  // macOS Command (Left)
+constexpr uint32_t kSuperR    = 0xFFEC;  // macOS Command (Right)
 }  // namespace rfb_keysym
 
 struct ConnectionConfig {
@@ -275,6 +275,7 @@ public:
         (void)group_id;
         return false;
     }
+    virtual void EnqueueSyncDelay(uint32_t delay_ms) { (void)delay_ms; }
     virtual void FlushPendingKeys() {}
     virtual size_t GetPendingKeyCount() const noexcept { return 0; }
     // Milliseconds elapsed since the last wire key event was transmitted (0 while queue is non-empty).

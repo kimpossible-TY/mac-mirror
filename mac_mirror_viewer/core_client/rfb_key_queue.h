@@ -103,6 +103,19 @@ public:
         queue_.push_back(item);
     }
 
+    // Enqueues a non-cancellable FIFO settle delay barrier (e.g., when a just-in-time
+    // side-channel clipboard sync was dispatched right before Cmd+V).
+    void EnqueueBarrierDelay(uint32_t delay_ms, TimePoint now) {
+        if (delay_ms == 0) return;
+        FlushHoldTimers(now);
+
+        QueueItem item{};
+        item.is_delay_barrier = true;
+        item.cancellable = false;
+        item.release_at = now + std::chrono::milliseconds(delay_ms);
+        queue_.push_back(item);
+    }
+
     // Cancels the tail unsent cancellable tap if it belongs to group_id (with no barrier after it).
     // Returns true if the typo was absorbed locally before hitting the wire!
     bool TryCancelTailInGroup(uint32_t group_id) {
@@ -118,10 +131,10 @@ public:
         return true;
     }
 
-    // Releases all hold delays immediately (e.g. on focus loss, click, or command key).
+    // Releases all cancellable hold delays immediately (e.g. on focus loss, click, or command key).
     void FlushHoldTimers(TimePoint now) {
         for (auto& item : queue_) {
-            if (item.release_at > now) {
+            if (item.cancellable && item.release_at > now) {
                 item.release_at = now;
             }
         }
@@ -160,6 +173,10 @@ public:
 
         const QueueItem item = front;
         queue_.pop_front();
+
+        if (item.is_delay_barrier) {
+            return true;
+        }
 
         if (item.is_lang_toggle) {
             if (out_is_lang_toggle) *out_is_lang_toggle = true;
@@ -200,6 +217,7 @@ private:
         uint32_t keysym = 0;
         bool is_tap = false;
         bool is_lang_toggle = false;
+        bool is_delay_barrier = false;
         bool down = false;
         uint32_t group_id = 0;
         bool cancellable = false;
@@ -215,6 +233,9 @@ private:
     }
 
     int ComputeSpacingMs(const QueueItem& next) const noexcept {
+        if (next.is_delay_barrier) {
+            return 0;
+        }
         // Give macOS TISSelectInputSource a brief settle window so immediate typing
         // after Han/Eng never arrives in the previous language.
         if (last_sent_was_lang_toggle_) {

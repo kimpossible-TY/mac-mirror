@@ -12,8 +12,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$MacMirrorReleaseTag = "v1.1.3"
-$MacMirrorViewerUrl = "https://github.com/kimpossible-TY/mac-mirror/releases/download/$MacMirrorReleaseTag/mac-mirror-viewer.exe"
+$MacMirrorViewerUrl = "https://github.com/kimpossible-TY/mac-mirror/releases/latest/download/mac-mirror-viewer.exe"
 $MacMirrorTunnelUrl = "https://raw.githubusercontent.com/kimpossible-TY/mac-mirror/main/mac_vnc_tunnel.py"
 $TigerVncViewerUrl = "https://sourceforge.net/projects/tigervnc/files/stable/1.16.2/vncviewer64-1.16.2.exe/download"
 $TailscaleStableMetaUrl = "https://pkgs.tailscale.com/stable/?mode=json"
@@ -191,7 +190,7 @@ function Install-MacMirrorViewer {
             Write-Host "Mac Mirror Viewer is already up to date: $Executable" -ForegroundColor DarkGray
             return $true
         }
-        Write-Host "Updating Mac Mirror Viewer to release $MacMirrorReleaseTag..." -ForegroundColor Cyan
+        Write-Host "Updating Mac Mirror Viewer to latest release..." -ForegroundColor Cyan
     }
 
     $DownloadPath = Join-Path $InstallDir ("mac-mirror-viewer-{0}.exe" -f [Guid]::NewGuid().ToString("N"))
@@ -212,7 +211,7 @@ function Install-MacMirrorViewer {
         }
         Move-Item -LiteralPath $DownloadPath -Destination $Executable -Force
         Add-UserPathEntry -Directory $InstallDir
-        Write-Host "Mac Mirror Viewer $MacMirrorReleaseTag installed and verified: $Executable" -ForegroundColor DarkGray
+        Write-Host "Mac Mirror Viewer (latest release) installed and verified: $Executable" -ForegroundColor DarkGray
         return $true
     }
     catch {
