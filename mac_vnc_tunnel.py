@@ -884,6 +884,10 @@ def cmd_connect(args: argparse.Namespace) -> int:
             native_extra_args.extend(["--quality", args.quality])
         if args.frame_gen:
             native_extra_args.extend(["--frame-gen", args.frame_gen])
+        if args.predictive_scroll:
+            native_extra_args.extend(["--predictive-scroll", args.predictive_scroll])
+        if args.predictive_switch:
+            native_extra_args.extend(["--predictive-switch", args.predictive_switch])
         if args.no_magic_typing:
             native_extra_args.append("--no-magic-typing")
         if args.helper_port is not None:
@@ -1106,6 +1110,18 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("adaptive", "sharp", "turbo"),
         default=None,
         help="Quality mode for mac-mirror-viewer.exe.",
+    )
+    parser.add_argument(
+        "--predictive-scroll",
+        choices=("auto", "off"),
+        default=None,
+        help="Learn vertical wheel movement in this session or use the original scroll glide.",
+    )
+    parser.add_argument(
+        "--predictive-switch",
+        choices=("auto", "off"),
+        default=None,
+        help="Learn app switches and preview confirmed cached windows in this session.",
     )
     parser.add_argument(
         "--frame-gen",

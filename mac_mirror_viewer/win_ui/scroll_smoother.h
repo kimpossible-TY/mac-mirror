@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace mac_mirror {
@@ -128,6 +129,8 @@ struct ScrollVisualState {
     float offset_y = 0.0f;            // Framebuffer-pixel vertical glide offset decaying to 0
     int last_dx = 0;                  // Exact dx of most recent detected scroll update
     int last_dy = 0;                  // Exact dy of most recent detected scroll update
+    bool preview = false;            // Mask rows outside the known framebuffer.
+    uint32_t edge_rgb = 0;
 };
 
 // High-precision 2D rigid translation interpolator for text & document scrolling.
@@ -809,13 +812,62 @@ public:
     }
 
     // Processes an incoming framebuffer update. Returns true if smooth scroll interpolation activated.
+    // Sparse glyphs can split a fully translating document into strips in
+    // RefineScrollRegion. An exact match of *all* overlapping rows is
+    // stronger evidence. Even a single stationary label falls back to trim.
+    static bool ExactVerticalOverlap(const uint8_t* prev, const uint8_t* curr,
+                                     uint32_t w, uint32_t h, uint32_t stride,
+                                     const ScrollRegion& r, int dy) noexcept {
+        if (!prev || !curr || r.x >= w || r.y >= h || r.w > w-r.x || r.h > h-r.y ||
+            r.w < kMinRegionWidth || r.h < kMinRegionHeight || stride < size_t(w)*4 ||
+            dy == 0 || dy < -kMaxScrollShiftPx || dy > kMaxScrollShiftPx ||
+            static_cast<uint32_t>(std::abs(dy)) >= r.h) return false;
+        const size_t a = size_t(r.y + std::max(dy, 0)) * stride + size_t(r.x)*4;
+        const size_t b = size_t(r.y + std::max(-dy, 0)) * stride + size_t(r.x)*4;
+        for (size_t y = 0; y < r.h - std::abs(dy); ++y) {
+            if (std::memcmp(prev + a + y*stride, curr + b + y*stride, size_t(r.w)*4))
+                return false;
+        }
+        return true;
+    }
+
+    // Sparse row sampling can miss real motion in a regularly spaced editor.
+    // A historical gain is only a search candidate. Certify the full overlap
+    // and a unique two-row boundary in the part common to every legal offset.
+    // A blank, stationary or periodically repeating page cannot certify itself.
+    static bool VerifyVerticalHint(const uint8_t* prev, const uint8_t* curr,
+                                   uint32_t w, uint32_t h, uint32_t stride,
+                                   const ScrollRegion& r, int hint) noexcept {
+        const int limit = std::min<int>(kMaxScrollShiftPx, int(uint64_t(r.h)*9/20));
+        if (hint < -limit || hint > limit || std::abs(hint)<kMinScrollShiftPx ||
+            !ExactVerticalOverlap(prev,curr,w,h,stride,r,hint)) return false;
+        const size_t width = size_t(r.w)*4;
+        const auto* p = prev + size_t(r.y)*stride + size_t(r.x)*4;
+        const auto* c = curr + size_t(r.y)*stride + size_t(r.x)*4;
+        // One unique pair is enough. Limit the scan on nearly blank pages.
+        const int end = std::min(int(r.h)-limit-1,limit+64);
+        for (int y=limit; y<end; ++y) {
+            const auto* line=c+size_t(y)*stride;
+            if (!std::memcmp(line,line+stride,width)) continue;
+            for (int shift=-limit; shift<=limit; ++shift) {
+                if (shift==hint) continue;
+                const auto* probe=p+size_t(y+shift)*stride;
+                if (!std::memcmp(line,probe,width) && !std::memcmp(line+stride,probe+stride,width))
+                    return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
     bool OnFrameUpdated(uint64_t now_ms,
                         const uint8_t* prev_bgra,
                         const uint8_t* curr_bgra,
                         uint32_t fb_w,
                         uint32_t fb_h,
                         uint32_t stride_bytes,
-                        const ScrollRegion& dirty_bounds) noexcept {
+                        const ScrollRegion& dirty_bounds,
+                        bool verify_vertical_overlap = false, int vertical_hint = 0) noexcept {
         // Track live inter-frame RFB cadence continuously (even outside wheel bursts)
         // so high-FPS links (>= ~33 FPS) automatically bypass synthetic scroll glide
         // just like FrameGen auto-bypass, delivering 100% untouched native frames.
@@ -857,6 +909,10 @@ public:
             }
         } else {
             dy = DetectVerticalTranslation(prev_bgra, curr_bgra, fb_w, fb_h, stride_bytes, dirty_bounds);
+            if (vertical_hint && dy != vertical_hint && verify_vertical_overlap &&
+                VerifyVerticalHint(prev_bgra,curr_bgra,fb_w,fb_h,stride_bytes,dirty_bounds,vertical_hint)) {
+                dy = vertical_hint;
+            }
             if (dy == 0) {
                 dx = DetectHorizontalTranslation(prev_bgra, curr_bgra, fb_w, fb_h, stride_bytes, dirty_bounds);
             }
@@ -869,8 +925,11 @@ public:
             return false;
         }
 
-        const ScrollRegion tightened = RefineScrollRegion(
-            prev_bgra, curr_bgra, fb_w, fb_h, stride_bytes, dirty_bounds, dx, dy);
+        const ScrollRegion tightened =
+            verify_vertical_overlap && dy && ExactVerticalOverlap(
+                prev_bgra, curr_bgra, fb_w, fb_h, stride_bytes, dirty_bounds, dy)
+            ? dirty_bounds
+            : RefineScrollRegion(prev_bgra, curr_bgra, fb_w, fb_h, stride_bytes, dirty_bounds, dx, dy);
         if (tightened.w < kMinRegionWidth || tightened.h < kMinRegionHeight) {
             ResetAnimation();
             return false;
@@ -914,6 +973,7 @@ public:
         }
 
         state_.active = true;
+        state_.preview = false;
         state_.has_prev_composite = true;
         state_.region = tightened;
         state_.offset_x = next_ox;
@@ -922,6 +982,27 @@ public:
         state_.last_dy = dy;
         last_tick_ms_ = now_ms;
         return true;
+    }
+
+    // The new bitmap has already moved by last_dy. Leave only the part that
+    // was not displayed locally for the spring, preserving its time constant.
+    void CreditVerticalPreview(int shown, uint32_t edge_rgb) noexcept {
+        if (!state_.active || state_.last_dx || !shown || !state_.last_dy ||
+            (shown > 0) != (state_.last_dy > 0)) return;
+        if (shown == state_.last_dy) {
+            ResetAnimation();
+            return;
+        }
+        const float remaining = static_cast<float>(state_.last_dy - shown);
+        vel_y_ *= remaining / state_.offset_y;
+        state_.offset_y = remaining;
+        // A shorter reply can arrive near a document boundary. Return from
+        // the already displayed position without jumping or repeating a line.
+        if (std::abs(shown) > std::abs(state_.last_dy)) {
+            state_.preview = true;
+            state_.has_prev_composite = false;
+            state_.edge_rgb = edge_rgb;
+        }
     }
 
     // Advances the interval-matched critically-damped spring glide (zero overshoot, zero velocity spike).
@@ -962,6 +1043,7 @@ public:
         if (std::fabs(state_.offset_x) < kSettleThresholdPx &&
             std::fabs(state_.offset_y) < kSettleThresholdPx) {
             state_.active = false;
+            state_.preview = false;
             state_.has_prev_composite = false;
             state_.offset_x = 0.0f;
             state_.offset_y = 0.0f;
@@ -976,6 +1058,7 @@ public:
 
     void ResetAnimation() noexcept {
         state_.active = false;
+        state_.preview = false;
         state_.has_prev_composite = false;
         state_.offset_x = 0.0f;
         state_.offset_y = 0.0f;

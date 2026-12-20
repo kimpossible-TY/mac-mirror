@@ -21,7 +21,9 @@
 #include "frame_gen_mode.h"
 #include "magic_text_overlay.h"
 #include "rfb_session.h"
-#include "scroll_smoother.h"
+#include "predictive_scroll.h"
+#include "scroll_compositor.h"
+#include "app_switch_compositor.h"
 #if __has_include("d3d_frame_interpolator.h")
 #include "d3d_frame_interpolator.h"
 #define MAC_MIRROR_HAS_FRAME_INTERPOLATOR 1
@@ -155,9 +157,43 @@ public:
     }
     uint32_t last_fb_stride() const noexcept { return fb_width_ * 4u; }
 
+    void SetPredictiveSwitch(bool enabled) { app_switch_.SetEnabled(enabled); }
+    void ResetAppSwitch() { app_switch_.Reset(); }
+    bool CancelAppSwitch() { return app_switch_.Cancel(); }
+    bool WaitingForSwitch() const { return app_switch_.waiting(); }
+    Rect PrefetchVisibleApp(uint64_t now) { return app_switch_.Prefetch(now); }
+    bool ObserveApp(const RemoteTextContext& ctx, Rect crop, uint64_t now, uint64_t generation) {
+        if (!app_switch_.enabled()) return false;
+        return app_switch_.Observe(FocusedWindow(ctx, fb_width_, fb_height_, crop), now, generation);
+    }
+    void BeginAppSwitch(SwitchIntent kind, uint64_t now, uint64_t generation, uint32_t x=0, uint32_t y=0) {
+        if (!app_switch_.enabled() || !frame_bitmap_ || generation != uploaded_frame_gen_ ||
+            (kind == SwitchIntent::OutsideClick && app_switch_.current().contains(x,y))) return;
+        app_switch_.Begin(kind, now, generation, [this](Rect r) {
+            return CopyAppWindow(d2d_rt_, frame_bitmap_, r);
+        });
+    }
+    void CommitAppSwitch(uint64_t now, uint64_t generation) { app_switch_.Commit(now,generation); }
+
     // Rigid 2D scroll translation smoothing hooks (priority over optical-flow/CNN during text scrolls).
-    void NotifyVerticalWheel(uint64_t now_ms, int steps_vertical) noexcept {
-        scroll_interp_.NotifyVerticalWheel(now_ms, steps_vertical);
+    void SetPredictiveScroll(bool enabled) noexcept { scroll_interp_.SetEnabled(enabled); }
+    bool SetScrollContext(const RemoteTextContext& c) noexcept {
+        bool redraw = scroll_interp_.SetContext(c.connected ? c.scroll_context : 0, c.connected && c.secure,
+                                 c.step_gain_milli, c.pixel_gain_milli, c.switch_window, c.connection_epoch);
+        if (!scroll_interp_.edge().rows) edge_bitmap_.Reset();
+        return redraw;
+    }
+    WheelObservation TakeWheelFeedback() noexcept { return scroll_interp_.TakeFeedback(); }
+    bool CancelScrollPrediction() noexcept {
+        edge_bitmap_.Reset();
+        scroll_interp_.InvalidateDocument();
+        return scroll_interp_.CancelPrediction();
+    }
+    void NotifyVerticalWheel(uint64_t now_ms, int units, WheelSource source,
+                             uint32_t x, uint32_t y) noexcept {
+        scroll_interp_.NotifyVerticalWheel(now_ms, units, source, x, y,
+                                          last_fb_bgra(), fb_width_, fb_height_, last_fb_stride());
+        edge_bitmap_ = UploadEdge(d2d_rt_,scroll_interp_.edge());
     }
     void NotifyHorizontalWheel(uint64_t now_ms, int steps_horizontal) noexcept {
         scroll_interp_.NotifyHorizontalWheel(now_ms, steps_horizontal);
@@ -177,7 +213,7 @@ public:
 
     bool IsFrameGenAnimating(FrameGenMode mode, uint64_t now_ms) const noexcept {
 #if MAC_MIRROR_HAS_FRAME_INTERPOLATOR
-        return frame_interp_.IsAnimating(mode, now_ms);
+        return !app_switch_.blocks_interpolation() && !scroll_interp_.BlocksFrameGen() && frame_interp_.IsAnimating(mode, now_ms);
 #else
         (void)mode;
         (void)now_ms;
@@ -193,7 +229,7 @@ public:
 
     bool IsPeriodicLoopLocked(uint64_t now_ms) const noexcept {
 #if MAC_MIRROR_HAS_PERIODIC_ANIM_LEARNER
-        return anim_learner_.IsLocked(now_ms);
+        return !app_switch_.blocks_interpolation() && !scroll_interp_.BlocksFrameGen() && anim_learner_.IsLocked(now_ms);
 #else
         (void)now_ms;
         return false;
@@ -271,7 +307,9 @@ private:
     uint32_t fb_height_ = 0;
     uint64_t uploaded_frame_gen_ = 0;
     std::vector<uint8_t> prev_fb_bgra_;
-    ScrollMotionInterpolator scroll_interp_;
+    ScrollController scroll_interp_;
+    EdgeBitmap edge_bitmap_;
+    GpuAppSwitch app_switch_;
 #if MAC_MIRROR_HAS_FRAME_INTERPOLATOR
     D3DFrameInterpolator frame_interp_;
 #endif

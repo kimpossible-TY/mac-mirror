@@ -91,6 +91,7 @@ public:
             {
                 std::lock_guard<std::mutex> qlock(ctrl_mutex_);
                 adaptive_ = AdaptiveQualityController(config_.initial_quality);
+                visible_request_ = {};
             }
             {
                 std::lock_guard<std::mutex> klock(key_mutex_);
@@ -348,6 +349,12 @@ public:
         adaptive_.RequestFullRefresh();
     }
 
+    void RequestVisibleRefresh(Rect bounds) override {
+        std::lock_guard<std::mutex> lock(ctrl_mutex_);
+        visible_request_ = bounds;
+        visible_deadline_ = AdaptiveQualityController::Clock::now() + std::chrono::milliseconds(1200);
+    }
+
     void SetUpdateRegion(Rect region) override {
         std::lock_guard<std::mutex> lock(ctrl_mutex_);
         if (update_region_.x == region.x && update_region_.y == region.y &&
@@ -355,6 +362,7 @@ public:
             return;
         }
         update_region_ = region;
+        visible_request_ = {};
         adaptive_.RequestFullRefresh();
     }
 
@@ -903,7 +911,8 @@ private:
                 }
 
                 bool incremental = !decision.request_full_refresh;
-                const Rect req = EffectiveRequestRect(cur_w, cur_h);
+                Rect req = EffectiveRequestRect(cur_w, cur_h);
+                if (incremental && TakeVisibleRefresh(req)) incremental = false;
                 if (!SendWireFramebufferUpdateRequest(incremental, req.x, req.y, req.w, req.h, &err)) {
                     ReportError("Connection lost sending FramebufferUpdateRequest: " + err, false);
                     return;
@@ -912,7 +921,7 @@ private:
                 last_fbur_sent_time = AdaptiveQualityController::Clock::now();
                 {
                     std::lock_guard<std::mutex> lock(ctrl_mutex_);
-                    adaptive_.CommitAppliedFormat(current_bpp, !incremental);
+                    adaptive_.CommitAppliedFormat(current_bpp, decision.request_full_refresh);
                     adaptive_.OnUpdateRequestSent(last_fbur_sent_time, false);
                 }
             } else {
@@ -988,8 +997,9 @@ private:
                             AdaptiveQualityController::Clock::now(), current_bpp);
                     }
                     if (!pipe_decision.format_changed && !pipe_decision.request_full_refresh) {
-                        const Rect req = EffectiveRequestRect(cur_w, cur_h);
-                        if (!SendWireFramebufferUpdateRequest(true, req.x, req.y, req.w, req.h, &err)) {
+                        Rect req = EffectiveRequestRect(cur_w, cur_h);
+                        const bool incremental = !TakeVisibleRefresh(req);
+                        if (!SendWireFramebufferUpdateRequest(incremental, req.x, req.y, req.w, req.h, &err)) {
                             ReportError("Connection lost pipelining FramebufferUpdateRequest: " + err, false);
                             return;
                         }
@@ -1256,6 +1266,21 @@ private:
     mutable std::mutex ctrl_mutex_;
     AdaptiveQualityController adaptive_;
     Rect update_region_{};
+    Rect visible_request_{};
+    AdaptiveQualityController::TimePoint visible_deadline_{};
+
+    // Substitute one regular incremental request at a protocol safe point.
+    // Never add an outstanding request, move the crop or delay user input.
+    bool TakeVisibleRefresh(Rect& area) {
+        std::lock_guard<std::mutex> lock(ctrl_mutex_);
+        const auto b = visible_request_;
+        visible_request_ = {};
+        if (!b.w || !b.h || uint64_t(b.w)*b.h > 2u*1024u*1024u ||
+            b.x < area.x || b.y < area.y || b.x+b.w > area.x+area.w || b.y+b.h > area.y+area.h ||
+            AdaptiveQualityController::Clock::now() > visible_deadline_) return false;
+        area = b;
+        return true;
+    }
 
     Rect EffectiveRequestRect(uint16_t cur_w, uint16_t cur_h) const noexcept {
         Rect region{};

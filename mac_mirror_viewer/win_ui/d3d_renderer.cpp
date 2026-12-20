@@ -7,6 +7,7 @@
 #include <cstdio>
 
 #include "cli_options.h"
+#include "scroll_compositor.h"
 #if __has_include("periodic_anim_learner.h")
 #include "periodic_anim_learner.h"
 #endif
@@ -293,6 +294,7 @@ bool D3DRenderer::CreateSwapChainResources() {
 }
 
 void D3DRenderer::ReleaseSwapChainResources() {
+    app_switch_.Reset();
 #if MAC_MIRROR_HAS_FRAME_INTERPOLATOR
     frame_interp_.ReleaseRenderTargetInterop();
 #endif
@@ -306,6 +308,7 @@ void D3DRenderer::ReleaseSwapChainResources() {
     magic_tail_bmp_w_ = 0;
     magic_tail_bmp_h_ = 0;
     SafeRelease(prev_frame_bitmap_);
+    edge_bitmap_.Reset();
     has_prev_frame_bitmap_ = false;
     SafeRelease(frame_bitmap_);
     SafeRelease(brush_);
@@ -482,7 +485,8 @@ void D3DRenderer::SyncFramebuffer(RfbSession* session,
         SafeRelease(prev_frame_bitmap_);
         has_prev_frame_bitmap_ = false;
         SafeRelease(frame_bitmap_);
-        scroll_interp_.ResetAnimation();
+        scroll_interp_.Reset();
+        app_switch_.Reset();
 #if MAC_MIRROR_HAS_FRAME_INTERPOLATOR
         frame_interp_.ResetPacer();
 #endif
@@ -527,6 +531,7 @@ void D3DRenderer::SyncFramebuffer(RfbSession* session,
         return;
     }
 
+    app_switch_.OnPixels(fb.generation);
     // Compute dirty bounding box before uploading so wheel-scroll translation detection
     // can compare prev_fb_bgra_ against the new framebuffer strictly within the changed area.
     ScrollRegion dirty_bounds{};
@@ -648,6 +653,11 @@ void D3DRenderer::SyncFramebuffer(RfbSession* session,
             prev_fb_bgra_.assign(fb.pixels_bgra, fb.pixels_bgra + expected_bytes);
         }
     }
+    for (const auto& update : dirty_rects) {
+        if (app_switch_.Refresh(update,now_ms,[this](Rect r) {
+            return CopyAppWindow(d2d_rt_,frame_bitmap_,r);
+        })) break;
+    }
     uploaded_frame_gen_ = fb.generation;
 }
 
@@ -678,14 +688,15 @@ bool D3DRenderer::RenderFrame(const RenderUiState& state, UiHitRegions* out_regi
 
     const ScrollVisualState& sv = scroll_interp_.state();
     const bool rigid_scroll_active =
-        !state.show_modal && sv.active && sv.region.w > 0 && sv.region.h > 0 &&
+        !state.show_modal && !app_switch_.blocks_interpolation() && sv.active && sv.region.w > 0 && sv.region.h > 0 &&
         (std::fabs(sv.offset_x) >= ScrollMotionInterpolator::kSettleThresholdPx ||
          std::fabs(sv.offset_y) >= ScrollMotionInterpolator::kSettleThresholdPx);
 
 #if MAC_MIRROR_HAS_FRAME_INTERPOLATOR
     // Rigid 2D scroll translation and active Magic Text Overlay take priority over
     // optical-flow / CNN warping so crisp typography never wobbles or smears.
-    const bool bypass_frame_gen = rigid_scroll_active || (!state.show_modal && state.magic_overlay.active);
+    const bool bypass_frame_gen = app_switch_.blocks_interpolation() || rigid_scroll_active || scroll_interp_.BlocksFrameGen() ||
+                                  (!state.show_modal && state.magic_overlay.active);
     ID2D1Bitmap* interp_bmp =
         (!state.show_modal && !bypass_frame_gen && state.frame_gen_mode != FrameGenMode::Off &&
          frame_interp_.MatchesCrop(crop_x, crop_y, crop_w, crop_h))
@@ -698,7 +709,8 @@ bool D3DRenderer::RenderFrame(const RenderUiState& state, UiHitRegions* out_regi
 #if MAC_MIRROR_HAS_PERIODIC_ANIM_LEARNER
     AnimRoi loop_roi{};
     bool has_loop_roi = false;
-    if (!state.show_modal && state.frame_gen_mode != FrameGenMode::Off &&
+    if (!state.show_modal && !app_switch_.blocks_interpolation() && !rigid_scroll_active && !scroll_interp_.BlocksFrameGen() &&
+        state.frame_gen_mode != FrameGenMode::Off &&
         frame_bitmap_ && fb_width_ > 0 && fb_height_ > 0 &&
         anim_learner_.SynthesizeAt(state.now_ms, &loop_roi, &loop_roi_scratch_) &&
         loop_roi.w > 0 && loop_roi.h > 0 &&
@@ -765,61 +777,11 @@ bool D3DRenderer::RenderFrame(const RenderUiState& state, UiHitRegions* out_regi
             // 1. Always draw the full crisp framebuffer first (stationary headers, sidebars, chrome).
             draw_bmp(frame_bitmap_, dst_rect, src_rect);
 
-            // 2. When rigid 2D text scroll translation is active, composite prev_frame (exiting edge)
-            //    + curr_frame (gliding/entering slab) inside the tightened moving viewport at 60/120Hz
-            //    with 100% native-sharp pixels and ZERO edge duplication or wobble.
             if (rigid_scroll_active) {
-                const float sx = regions.remote_viewport.width() / crop_wf;
-                const float sy = regions.remote_viewport.height() / crop_hf;
-                const D2D1_RECT_F clip_dst = D2D1::RectF(
-                    regions.remote_viewport.left + (static_cast<float>(sv.region.x) - crop_xf) * sx,
-                    regions.remote_viewport.top + (static_cast<float>(sv.region.y) - crop_yf) * sy,
-                    regions.remote_viewport.left + (static_cast<float>(sv.region.x + sv.region.w) - crop_xf) * sx,
-                    regions.remote_viewport.top + (static_cast<float>(sv.region.y + sv.region.h) - crop_yf) * sy);
-                const D2D1_RECT_F region_src = D2D1::RectF(
-                    static_cast<float>(sv.region.x),
-                    static_cast<float>(sv.region.y),
-                    static_cast<float>(sv.region.x + sv.region.w),
-                    static_cast<float>(sv.region.y + sv.region.h));
-
-                const float dx_vp = sv.offset_x * sx;
-                const float dy_vp = sv.offset_y * sy;
-
-                d2d_rt_->PushAxisAlignedClip(dst_rect, D2D1_ANTIALIAS_MODE_ALIASED);
-                d2d_rt_->PushAxisAlignedClip(clip_dst, D2D1_ANTIALIAS_MODE_ALIASED);
-
-                // Layer A: Exiting edge from previous frame aligned seamlessly at (offset - last_d)
-                if (prev_frame_bitmap_ && has_prev_frame_bitmap_ && sv.has_prev_composite) {
-                    const float prev_dx_vp = (sv.offset_x - static_cast<float>(sv.last_dx)) * sx;
-                    const float prev_dy_vp = (sv.offset_y - static_cast<float>(sv.last_dy)) * sy;
-                    const D2D1_RECT_F prev_shifted_dst = D2D1::RectF(
-                        clip_dst.left + prev_dx_vp,
-                        clip_dst.top + prev_dy_vp,
-                        clip_dst.right + prev_dx_vp,
-                        clip_dst.bottom + prev_dy_vp);
-                    draw_bmp(prev_frame_bitmap_, prev_shifted_dst, region_src);
-                }
-
-                // Layer B: Current frame gliding smoothly toward 0, clipped to valid non-duplicated region
-                const D2D1_RECT_F curr_valid_clip = D2D1::RectF(
-                    clip_dst.left + std::max(0.0f, dx_vp),
-                    clip_dst.top + std::max(0.0f, dy_vp),
-                    clip_dst.right + std::min(0.0f, dx_vp),
-                    clip_dst.bottom + std::min(0.0f, dy_vp));
-                if (curr_valid_clip.right > curr_valid_clip.left &&
-                    curr_valid_clip.bottom > curr_valid_clip.top) {
-                    const D2D1_RECT_F shifted_dst = D2D1::RectF(
-                        clip_dst.left + dx_vp,
-                        clip_dst.top + dy_vp,
-                        clip_dst.right + dx_vp,
-                        clip_dst.bottom + dy_vp);
-                    d2d_rt_->PushAxisAlignedClip(curr_valid_clip, D2D1_ANTIALIAS_MODE_ALIASED);
-                    draw_bmp(frame_bitmap_, shifted_dst, region_src);
-                    d2d_rt_->PopAxisAlignedClip();
-                }
-
-                d2d_rt_->PopAxisAlignedClip();
-                d2d_rt_->PopAxisAlignedClip();
+                DrawScrollLayers(d2d_rt_, brush_, frame_bitmap_,
+                                 has_prev_frame_bitmap_ ? prev_frame_bitmap_ : nullptr,
+                                 sv, dst_rect, src_rect, draw_bmp,
+                                 scroll_interp_.edge().rows ? edge_bitmap_.Get() : nullptr);
             }
         }
 
@@ -844,6 +806,9 @@ bool D3DRenderer::RenderFrame(const RenderUiState& state, UiHitRegions* out_regi
             d2d_rt_->PopAxisAlignedClip();
         }
 #endif
+        if (!state.show_modal && !state.magic_overlay.active && state.session_state == SessionState::Connected) {
+            DrawAppPreview(d2d_rt_,brush_,fmt_small_,app_switch_,dst_rect,src_rect,state.dpi_scale);
+        }
     }
 
     if (!state.show_modal && state.magic_overlay.active && frame_bitmap_ && fb_width_ > 0 && fb_height_ > 0 &&
@@ -890,7 +855,9 @@ bool D3DRenderer::RenderFrame(const RenderUiState& state, UiHitRegions* out_regi
 
     const UINT sync_interval = is_warp_ ? 0u : 1u;
     HRESULT present_hr = swap_chain_->Present(sync_interval, 0);
-    return present_hr != DXGI_STATUS_OCCLUDED && SUCCEEDED(present_hr);
+    const bool presented = present_hr != DXGI_STATUS_OCCLUDED && SUCCEEDED(present_hr) && SUCCEEDED(hr);
+    if (presented && !state.show_modal && frame_bitmap_) scroll_interp_.OnPresented();
+    return presented;
 }
 
 void D3DRenderer::DrawTextLine(const std::wstring& text,

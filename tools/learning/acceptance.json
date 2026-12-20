@@ -1,0 +1,22 @@
+{
+  "schema_version":1, "stage":"design", "target_surface":"mixed",
+  "project_id":"mac-mirror", "plan_id":"learning-storage-v1", "task_id":"long-term-learning",
+  "features":[
+    {"id":"settings","required_modes":["native_interaction"]},
+    {"id":"storage","required_modes":["automated_test"]},
+    {"id":"prediction","required_modes":["automated_test"]},
+    {"id":"colab","required_modes":["automated_test"]},
+    {"id":"deployment","required_modes":["automated_test"]},
+    {"id":"live","required_modes":["native_interaction"]}
+  ],
+  "cases":[
+    {"id":"select","feature_id":"settings","task_ref":"long-term-learning","role":"tester","mode":"native_interaction","preconditions":["Native settings on macOS with isolated data"],"steps":["Change the learning folder, toggle learning and automatic backup, edit limits and save. Reopen the app."],"expected":["Saved paths and choices survive reopening. Invalid destinations are rejected."]},
+    {"id":"backup","feature_id":"settings","task_ref":"long-term-learning","role":"tester","mode":"native_interaction","preconditions":["Configured local backup folder"],"steps":["Run manual backup, review status and open the key export file chooser then cancel."],"expected":["Backup count or success is visible. No key is written on cancel."]},
+    {"id":"recover","feature_id":"storage","task_ref":"long-term-learning","role":"tester","mode":"automated_test","preconditions":["Isolated learning home and mock volumes"],"steps":["Write, migrate, unmount, reconnect, back up, restore and tamper with encrypted batches."],"expected":["No fallback to an unmounted path, no plaintext and no corrupted import."]},
+    {"id":"online","feature_id":"prediction","task_ref":"long-term-learning","role":"tester","mode":"automated_test","preconditions":["Controlled app changes, input and image pairs"],"steps":["Restart the learner and check predictions. Exercise viewer safety gates."],"expected":["Rehydrated predictions stay session local. Unconfirmed switches and invalid tiles are suppressed."]},
+    {"id":"train","feature_id":"colab","task_ref":"long-term-learning","role":"tester","mode":"automated_test","preconditions":["Encrypted synthetic traces and a temporary test key"],"steps":["Execute notebook training code for GRU and Transformer and load the authenticated result."],"expected":["Chronological evaluation and quality gate work. Small or corrupt datasets cannot promote a model."]},
+    {"id":"drive","feature_id":"deployment","task_ref":"long-term-learning","role":"tester","mode":"automated_test","preconditions":["Mac configured with an SSD and Google Drive backup"],"steps":["Compare Drive metadata against local dataset, marker and notebook."],"expected":["All three server-side SHA-256 values match. Each file is private."]},
+    {"id":"login","feature_id":"deployment","task_ref":"long-term-learning","role":"tester","mode":"automated_test","preconditions":["macOS login helper installed"],"steps":["Inspect the running service and its independent Accessibility, SSD and backup status."],"expected":["Service has Accessibility, reads the external store and sees the initial backup."]},
+    {"id":"desktop","feature_id":"live","task_ref":"long-term-learning","role":"tester","mode":"native_interaction","preconditions":["Unlocked Mac, a previous desktop trace and an L4 Windows VM"],"steps":["Switch between Chrome and TextEdit and scroll over the restricted RFB test bridge using replayed priors."],"expected":["All 112 final readbacks match, both arms are measured, and the launcher policy is derived from the checked metrics."]}
+  ]
+}

@@ -12,7 +12,8 @@
 #include "../../mac_mirror_viewer/win_ui/keymap_win32.h"
 #include "../../mac_mirror_viewer/win_ui/korean_ime_2bulsik.h"
 #include "../../mac_mirror_viewer/win_ui/magic_text_overlay.h"
-#include "../../mac_mirror_viewer/win_ui/scroll_smoother.h"
+#include "../../mac_mirror_viewer/win_ui/predictive_scroll.h"
+#include "../../mac_mirror_viewer/win_ui/app_switch.h"
 
 #if __has_include("../../mac_mirror_viewer/win_ui/d3d_frame_interpolator.h")
 #include "../../mac_mirror_viewer/win_ui/d3d_frame_interpolator.h"
@@ -68,6 +69,9 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <wrl/client.h>
+#include "../../mac_mirror_viewer/win_ui/scroll_compositor.h"
+#include "../../mac_mirror_viewer/win_ui/app_switch_compositor.h"
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -1312,6 +1316,180 @@ void TestKeyMapClipboardAndCliOptions() {
 // ============================================================================
 // 7. Wheel-Scroll Translation Interpolator (Code/Document Smooth Scroll)
 // ============================================================================
+void TestAppSwitch() {
+    AppOptions options;
+    CHECK_TRUE(options.predictive_switch);
+    CHECK_TRUE(ParseCommandLineArgs({"--predictive-switch", "off"}, &options));
+    CHECK_TRUE(!options.predictive_switch && options.predictive_scroll);
+    CHECK_TRUE(ParseCommandLineArgs({"--predictive-switch=auto"}, &options));
+    CHECK_TRUE(options.predictive_switch);
+    CHECK_TRUE(!ParseCommandLineArgs({"--predictive-switch=invalid"}, &options));
+
+    KeyMapEngine keys;
+    KeyModifierState mods{};
+    CHECK_TRUE(!keys.IsRemoteAppSwitch(win_vk::kTab, mods));
+    mods.ctrl = true;
+    CHECK_TRUE(keys.IsRemoteAppSwitch(win_vk::kTab, mods));
+    CHECK_TRUE(keys.IsCommandKey(win_vk::kControl));
+    mods.shift = true;
+    CHECK_TRUE(keys.IsRemoteAppSwitch(win_vk::kTab, mods));
+    mods.alt = true;
+    CHECK_TRUE(!keys.IsRemoteAppSwitch(win_vk::kTab, mods));
+    mods.alt = false;
+    keys.SetSwapCtrlCmd(false);
+    CHECK_TRUE(!keys.IsRemoteAppSwitch(win_vk::kTab, mods));
+    mods.ctrl = false;
+    mods.win = true;
+    CHECK_TRUE(keys.IsRemoteAppSwitch(win_vk::kTab, mods) && keys.IsCommandKey(win_vk::kLWin));
+
+    RemoteTextContext ctx{};
+    const std::string fields = R"({"v":1,"scroll_context":4,"switch_window":7,"switch_x":4,"switch_y":6,"switch_w":300,"switch_h":120,"desktop_w":640,"desktop_h":400)";
+    for (const auto* bad : {",\"secure\":false}", ",\"ax_trusted\":true}",
+                            ",\"ax_trusted\":true,\"secure\":true}", ",\"ax_trusted\":false,\"secure\":false}"}) {
+        CHECK_TRUE(ParseRemoteTextContextJson(fields+bad, &ctx));
+        CHECK_EQ(ctx.switch_window, 0u);
+    }
+    CHECK_TRUE(ParseRemoteTextContextJson(fields+",\"ax_trusted\":true,\"secure\":false}", &ctx));
+    CHECK_TRUE(!FocusedWindow(ctx,1280,800).app);
+    ctx.connection_epoch = 5;
+    auto window = FocusedWindow(ctx,1280,800);
+    CHECK_TRUE(window.app == 4 && window.window == 7 && window.bounds.x == 8 &&
+               window.bounds.y == 12 && window.bounds.w == 600 && window.bounds.h == 240);
+    CHECK_TRUE(!FocusedWindow(ctx,1280,800,{100,0,900,800}).app);
+    CHECK_TRUE(window.contains(8,12) && !window.contains(608,252));
+    ctx.switch_x = -1;
+    CHECK_TRUE(!FocusedWindow(ctx,1280,800).app);
+    ctx.switch_x = 4;
+    ctx.connected = false;
+    CHECK_TRUE(!FocusedWindow(ctx,1280,800).app);
+
+    const auto tap = SwitchIntent::CommandTab;
+    const auto click = SwitchIntent::OutsideClick;
+    AppTransitions model;
+    model.Learn(2,1,3,click);
+    CHECK_EQ(model.Predict(2,1,click),0u);
+    model.Learn(2,1,3,click);
+    model.Learn(3,1,2,click);
+    model.Learn(3,1,2,click);
+    CHECK_EQ(model.Predict(2,1,click),3u);
+    CHECK_EQ(model.Predict(3,1,click),2u);
+    CHECK_EQ(model.Predict(0,1,click),0u);
+    CHECK_EQ(model.Predict(2,1,tap),0u);
+    for (int i=0;i<32;i++) model.Learn(2,1,4,click);
+    CHECK_EQ(model.Predict(2,1,click),4u);
+
+    using Cache = AppSwitchCache<int>;
+    Cache cache;
+    const AppWindow a{1,11,1,{0,0,640,376}}, b{2,12,1,{0,0,640,376}};
+    {
+        RemoteTextContext ctx;
+        CHECK_TRUE(ParseRemoteTextContextJson(R"({"v":1,"learning":true,"ax_trusted":true,"secure":false,"switch_window":12,"switch_x":0,"switch_y":0,"switch_w":640,"switch_h":376,"scroll_context":2,"switch_prior":1,"pixel_gain_milli":4000,"step_gain_milli":-1})",&ctx));
+        CHECK_TRUE(ctx.learning && ctx.switch_prior == 1 && ctx.pixel_gain_milli == 4000 && !ctx.step_gain_milli);
+        CHECK_TRUE(ParseRemoteTextContextJson(R"({"v":1,"learning":true,"ax_trusted":true,"secure":true,"switch_prior":1})",&ctx));
+        CHECK_TRUE(!ctx.learning && !ctx.switch_prior);
+        Cache warm;
+        warm.Observe(a,100,1);
+        warm.Begin(tap,250,1,[](Rect){return 11;});
+        warm.Commit(251,1);
+        auto hint = b; hint.prior = 1;
+        warm.Observe(hint,260,1);
+        warm.Observe(hint,280,2);
+        warm.Begin(tap,430,2,[](Rect){return 12;});
+        warm.Commit(431,2);
+        CHECK_EQ(warm.predicted(),1u);
+        CHECK_TRUE(!warm.visible());
+        auto wrong = warm;
+        wrong.Observe({1,99,1,a.bounds},460,2);
+        CHECK_TRUE(!wrong.visible());
+        CHECK_TRUE(warm.Observe(a,460,2) && warm.image()==11);
+    }
+    {
+        Cache visible;
+        auto side = b;
+        side.bounds.x=650;
+        side.prior = 1;
+        visible.Observe(a,1000,1);
+        visible.Begin(tap,1200,1,[](Rect){return 11;});
+        visible.Commit(1201,1);
+        visible.Observe(side,1230,1);
+        visible.Observe(side,1350,2);
+        CHECK_TRUE(!visible.Prefetch(4000).w); // hidden
+        side.visible_prior = 11;
+        visible.Observe(side,4010,2);
+        Rect area = visible.Prefetch(4100);
+        CHECK_TRUE(area.w==640 && area.h==376 && !visible.Prefetch(4200).w);
+        CHECK_TRUE(!visible.Refresh({0,0,50,50},4250,[](Rect){return 23;}));
+        CHECK_TRUE(visible.Refresh(area,4300,[](Rect){return 23;}));
+        CHECK_TRUE(!visible.visible());
+        visible.Begin(tap,4500,3,[](Rect){return 12;});
+        CHECK_TRUE(!visible.waiting()); // frame still awaiting upload
+        visible.Observe(side,4600,3);
+        visible.Begin(tap,4750,3,[](Rect){return 12;});
+        visible.Commit(4750,3);
+        CHECK_TRUE(visible.Observe(a,4800,3) && visible.image()==23);
+    }
+    uint64_t now = 100, gen = 1;
+    cache.Observe(a,now,gen);
+    for (int i=0;i<4;++i) {
+        const auto target = i%2 ? a : b;
+        cache.Begin(tap,now+=150,gen,[&](Rect){return int(cache.current().window);});
+        cache.Commit(now,gen);
+        CHECK_EQ(cache.predicted(),0u);
+        CHECK_TRUE(!cache.Observe(target,now+=30,gen));
+        cache.Observe(target,now+=30,++gen);
+    }
+    cache.Begin(tap,now+=150,gen,[](Rect){return 11;});
+    CHECK_EQ(cache.predicted(),2u);
+    CHECK_TRUE(!cache.visible());
+    // The chooser can arrive before Command is released.
+    cache.Observe(a,now+=10,++gen);
+    cache.Commit(now,gen);
+    auto expect = cache;
+    CHECK_TRUE(cache.Observe(b,now+20,gen) && cache.visible() && cache.image()==12);
+    CHECK_TRUE(cache.blocks_interpolation());
+    auto expired = cache;
+    CHECK_TRUE(expired.Observe(b,now+20+Cache::kPreview,gen) && !expired.visible());
+    CHECK_TRUE(cache.Cancel() && !cache.waiting());
+    cache = expect;
+    cache.Observe(b,now+20,gen);
+    CHECK_TRUE(cache.Observe(b,now+30,gen+1) && !cache.visible() && cache.blocks_interpolation());
+    cache.OnPixels(gen+2);
+    CHECK_TRUE(!cache.blocks_interpolation());
+    for (auto wrong : {AppWindow{3,13,1,b.bounds}, AppWindow{2,99,1,b.bounds},
+                       AppWindow{2,12,1,{1,0,640,376}}, AppWindow{2,12,2,b.bounds}, AppWindow{}}) {
+        cache = expect;
+        cache.Observe(wrong,now+20,gen);
+        CHECK_TRUE(!cache.visible() && !cache.waiting());
+        if (wrong.epoch != 1) CHECK_EQ(cache.bytes(),0u);
+    }
+    cache = expect;
+    cache.OnPixels(gen+1);
+    CHECK_TRUE(!cache.Observe(b,now+20,gen+1) && !cache.visible());
+    cache = expect;
+    CHECK_TRUE(!cache.Observe(b,now+Cache::kWait,gen) && !cache.waiting());
+    cache.Observe(b,now+Cache::kLifetime,gen);
+    CHECK_EQ(cache.bytes(),0u);
+    cache.SetEnabled(false);
+    cache.Observe(a,now,gen);
+    cache.Begin(click,now+150,gen,[](Rect){return 1;});
+    CHECK_TRUE(!cache.waiting() && !cache.bytes());
+    cache.SetEnabled(true);
+    for (uint32_t i=1;i<=8;i++) {
+        AppWindow next{i,i,1,a.bounds};
+        cache.Observe(next,now+=200,++gen);
+        cache.Begin(click,now+=150,gen,[](Rect){return 1;});
+    }
+    CHECK_EQ(cache.bytes(),Cache::kSlots*a.bytes());
+    for (uint32_t i=9;i<=14;i++) {
+        AppWindow next{i,i,1,{0,0,3840,2160}};
+        cache.Observe(next,now+=200,++gen);
+        cache.Begin(click,now+=150,gen,[](Rect){return 1;});
+        CHECK_TRUE(cache.bytes() <= Cache::kBudget);
+    }
+    cache.Reset();
+    CHECK_TRUE(!cache.waiting() && !cache.bytes() && !cache.current().app);
+}
+
 void TestScrollMotionInterpolator() {
     constexpr uint32_t kW = 320;
     constexpr uint32_t kH = 240;
@@ -1347,6 +1525,316 @@ void TestScrollMotionInterpolator() {
     std::vector<uint8_t> curr_fb;
     fill_doc_pattern(&prev_fb, 0);
     fill_doc_pattern(&curr_fb, 48);  // Scrolled down 48px (curr[y] == prev[y + 48])
+
+    // Compare a cold, trained and disabled controller with identical frames.
+    {
+        AppOptions opts;
+        CHECK_TRUE(opts.predictive_scroll);
+        CHECK_TRUE(ParseCommandLineArgs({"--predictive-scroll", "off"}, &opts));
+        CHECK_TRUE(!opts.predictive_scroll);
+        CHECK_TRUE(ParseCommandLineArgs({"--predictive-scroll=auto"}, &opts));
+        CHECK_TRUE(opts.predictive_scroll);
+        CHECK_TRUE(!ParseCommandLineArgs({"--predictive-scroll=maybe"}, &opts));
+        RemoteTextContext ctx{};
+        CHECK_TRUE(ParseRemoteTextContextJson(R"({"v":1,"scroll_context":42})", &ctx));
+        CHECK_EQ(ctx.scroll_context, 42u);
+        CHECK_TRUE(ParseRemoteTextContextJson(R"({"v":1,"secure":true,"scroll_context":42})", &ctx));
+        CHECK_EQ(ctx.scroll_context, 0u);
+        CHECK_TRUE(ParseRemoteTextContextJson(R"({"v":1,"scroll_context":-1})", &ctx));
+        CHECK_EQ(ctx.scroll_context, 0u);
+        CHECK_TRUE(ParseRemoteTextContextJson(R"({"v":1})", &ctx));
+        CHECK_EQ(ctx.scroll_context, 0u);
+
+        const auto wheel = [&](ScrollController& c, uint64_t t, int amount = -1,
+                               WheelSource source = WheelSource::RfbSteps) {
+            c.NotifyVerticalWheel(t, amount, source, 160, 120, prev_fb.data(), kW, kH, kStride);
+        };
+        const auto reply = [&](ScrollController& c, uint64_t t, const std::vector<uint8_t>& next) {
+            return c.OnFrameUpdated(t, prev_fb.data(), next.data(), kW, kH, kStride, full_region);
+        };
+        const auto settle = [](ScrollController& c, uint64_t t) {
+            for (uint64_t tick = 10; tick <= 400; tick += 10) c.Advance(t + tick);
+        };
+        ScrollController learned, baseline(false);
+        {
+            DocumentTiles map;
+            CHECK_TRUE(ScrollMotionInterpolator::VerifyVerticalHint(
+                prev_fb.data(),curr_fb.data(),kW,kH,kStride,full_region,48));
+            CHECK_TRUE(!ScrollMotionInterpolator::VerifyVerticalHint(
+                prev_fb.data(),curr_fb.data(),kW,kH,kStride,full_region,47));
+            CHECK_TRUE(!ScrollMotionInterpolator::VerifyVerticalHint(
+                prev_fb.data(),prev_fb.data(),kW,kH,kStride,full_region,48));
+            std::vector<uint8_t> repeat(kH*kStride,0xee);
+            for (uint32_t y=0;y<kH;y+=4) repeat[kStride*y]=0;
+            CHECK_TRUE(ScrollMotionInterpolator::ExactVerticalOverlap(
+                repeat.data(),repeat.data(),kW,kH,kStride,full_region,48));
+            CHECK_TRUE(!ScrollMotionInterpolator::VerifyVerticalHint(
+                repeat.data(),repeat.data(),kW,kH,kStride,full_region,48));
+            map.Observe(100,prev_fb.data(),curr_fb.data(),kW,kH,kStride,full_region,48);
+            CHECK_EQ(map.position(),48);
+            CHECK_EQ(map.bytes(),48u*kStride);
+            auto edge = map.Lookup(120,full_region,-12);
+            CHECK_TRUE(edge.top && edge.rows==12 && edge.width==kW);
+            CHECK_TRUE(edge.bgra.size()==12u*kStride &&
+                       std::equal(edge.bgra.begin(),edge.bgra.end(),prev_fb.begin()+36*kStride));
+            CHECK_TRUE(!map.Lookup(120,full_region,12).rows);
+            CHECK_TRUE(!map.Lookup(16000,full_region,-12).rows);
+            auto altered=curr_fb;
+            altered[50*kStride+9] ^= 17;
+            CHECK_TRUE(!ScrollMotionInterpolator::VerifyVerticalHint(
+                prev_fb.data(),altered.data(),kW,kH,kStride,full_region,48));
+            map.Observe(200,prev_fb.data(),altered.data(),kW,kH,kStride,full_region,48);
+            CHECK_TRUE(!map.bytes());
+            ScrollController warm;
+            warm.SetContext(1,false,48000,0,31,1);
+            wheel(warm,1000);
+            CHECK_TRUE(!warm.state().preview);
+            CHECK_TRUE(reply(warm,1100,curr_fb));
+            auto label=warm.TakeFeedback();
+            CHECK_TRUE(label.app==1 && label.source==0 && label.units==-1 && label.dy==48 && label.latency==100);
+            CHECK_TRUE(!warm.TakeFeedback().app);
+            settle(warm,1100);
+            wheel(warm,2000,1);
+            CHECK_TRUE(warm.state().preview && warm.estimate_pixels()==-48);
+            CHECK_TRUE(warm.edge().rows>0);
+            auto new_window = warm;
+            new_window.SetContext(1,false,48000,0,32,1);
+            wheel(new_window,2500,1);
+            CHECK_TRUE(!new_window.state().preview && !new_window.edge().rows);
+            warm.SetContext(0,true);
+            CHECK_TRUE(!warm.state().preview && !warm.edge().rows);
+            warm.SetContext(1,false,24000,0,31,2);
+            wheel(warm,3000);
+            CHECK_TRUE(reply(warm,3100,curr_fb));
+            settle(warm,3100);
+            wheel(warm,4000);
+            CHECK_TRUE(!warm.state().preview);
+        }
+        for (auto* c : {&learned, &baseline}) {
+            c->SetContext(1, false);
+            for (uint64_t t : {1000u, 2000u, 3000u}) {
+                wheel(*c, t);
+                c->Advance(t+60);
+                CHECK_TRUE(!c->IsAnimating());
+                CHECK_TRUE(reply(*c, t+100, curr_fb));
+                CHECK_EQ(c->state().offset_y, 48.0f);
+                settle(*c, t+100);
+                CHECK_TRUE(!c->IsAnimating());
+            }
+        }
+        wheel(baseline, 4000);
+        CHECK_EQ(baseline.shown_pixels(), 0);
+        CHECK_TRUE(reply(baseline, 4100, curr_fb));
+        CHECK_EQ(baseline.state().offset_y, 48.0f);
+
+        ScrollController c = learned;
+        wheel(c, 4000);
+        CHECK_TRUE(c.state().preview && !c.state().has_prev_composite);
+        CHECK_EQ(c.estimate_pixels(), 48.0f);
+        CHECK_TRUE(c.shown_pixels() > 0);
+        int last = 0;
+        for (unsigned i = 0; i < 100; ++i) {
+            c.Advance(4000+i);
+            CHECK_TRUE(c.shown_pixels() >= last && c.shown_pixels() <= 18);
+            last = c.shown_pixels();
+            c.OnPresented();
+        }
+        CHECK_TRUE(reply(c, 4100, curr_fb));
+        CHECK_TRUE(!c.state().preview);
+        CHECK_EQ(c.state().offset_y, float(48-last));
+        CHECK_EQ(c.state().last_dy, 48);
+        settle(c, 4100);
+        CHECK_TRUE(!c.IsAnimating());
+        CHECK_EQ(c.state().offset_y, 0.0f);
+        CHECK_TRUE(c.BlocksFrameGen());
+        CHECK_TRUE(!reply(c, 5000, prev_fb));
+        CHECK_TRUE(!c.BlocksFrameGen());
+
+        // A new RFB frame can win the race with the first preview present.
+        c = learned;
+        wheel(c, 4000);
+        c.Advance(4020);
+        CHECK_TRUE(reply(c, 4021, curr_fb));
+        CHECK_EQ(c.state().offset_y, 48.0f);
+        CHECK_TRUE(!c.BlocksFrameGen());
+        c = learned;
+        wheel(c, 4000);
+        c.OnPresented();
+        const int visible = c.shown_pixels();
+        c.Advance(4030);
+        CHECK_TRUE(c.shown_pixels() > visible);
+        CHECK_TRUE(reply(c, 4031, curr_fb));
+        CHECK_EQ(c.state().offset_y, float(48-visible));
+
+        // A shorter real move must continue from the displayed lead, then
+        // correct smoothly with no doubled text at the newly exposed edge.
+        c = learned;
+        wheel(c, 4000);
+        c.Advance(4050);
+        c.OnPresented();
+        const int overshoot = c.shown_pixels() - 8;
+        CHECK_TRUE(overshoot > 0);
+        std::vector<uint8_t> short_scroll;
+        fill_doc_pattern(&short_scroll, 8);
+        CHECK_TRUE(reply(c, 4100, short_scroll));
+        CHECK_TRUE(c.state().preview && !c.state().has_prev_composite);
+        CHECK_EQ(c.state().offset_y, -float(overshoot));
+        c.Advance(4116);
+        CHECK_TRUE(c.state().offset_y > -float(overshoot) && c.state().offset_y < 0);
+        settle(c, 4116);
+        CHECK_TRUE(!c.IsAnimating() && !c.state().preview);
+
+        // App, transport and security boundaries do not borrow predictions.
+        c = learned;
+        c.SetContext(2, false);
+        std::vector<uint8_t> half;
+        fill_doc_pattern(&half, 24);
+        for (uint64_t t : {4000u, 5000u, 6000u}) {
+            wheel(c, t);
+            CHECK_TRUE(!c.state().preview);
+            CHECK_TRUE(reply(c, t+80, half));
+            settle(c, t+80);
+        }
+        wheel(c, 7000);
+        CHECK_EQ(c.estimate_pixels(), 24.0f);
+        CHECK_TRUE(c.SetContext(1, false));
+        wheel(c, 7100);
+        CHECK_EQ(c.estimate_pixels(), 48.0f);
+        CHECK_TRUE(c.SetContext(0, true));
+        wheel(c, 7200);
+        CHECK_TRUE(!c.state().preview);
+        c.SetContext(1, false);
+        for (uint64_t t : {8000u, 9000u, 10000u}) {
+            wheel(c, t, -12, WheelSource::HelperPixels);
+            CHECK_TRUE(!c.state().preview);
+            CHECK_TRUE(reply(c, t+100, half));
+            settle(c, t+100);
+        }
+        wheel(c, 11000, -18, WheelSource::HelperPixels);
+        CHECK_EQ(c.estimate_pixels(), 36.0f);
+        CHECK_TRUE(c.CancelPrediction());
+        wheel(c, 11100, 1);
+        CHECK_EQ(c.estimate_pixels(), -48.0f);
+        CHECK_TRUE(c.shown_pixels() < 0);
+        c.NotifyHorizontalWheel(11104, 1);
+        CHECK_TRUE(!c.state().preview);
+        wheel(c, 11200);
+        CHECK_TRUE(c.state().preview);
+        c.NotifyScrollInput(11201);
+        CHECK_TRUE(!c.state().preview);
+        c.Reset();
+        wheel(c, 11300);
+        CHECK_TRUE(!c.state().preview);
+
+        // Extra clicks cannot compound the lead or corrupt the estimate.
+        c = learned;
+        wheel(c, 4000);
+        c.Advance(4040);
+        const int lead = c.shown_pixels();
+        for (uint64_t t = 4041; t <= 4060; ++t) wheel(c, t);
+        CHECK_EQ(c.shown_pixels(), lead);
+        CHECK_TRUE(reply(c, 4100, half));
+        settle(c, 4100);
+        wheel(c, 5000);
+        CHECK_EQ(c.estimate_pixels(), 48.0f);
+        wheel(c, 5002, 1);
+        CHECK_TRUE(!c.state().preview);
+        CHECK_TRUE(reply(c, 5100, curr_fb));
+        CHECK_EQ(c.state().offset_y, 48.0f);
+
+        // A missing update, contradictory movement or reflow disarms stale gains.
+        c = learned;
+        wheel(c, 4000);
+        c.Advance(4250);
+        CHECK_TRUE(c.shown_pixels() > 0);
+        c.Advance(4350);
+        CHECK_TRUE(c.shown_pixels() < lead);
+        CHECK_TRUE(c.Advance(4400));
+        CHECK_TRUE(!c.IsAnimating());
+        wheel(c, 4500);
+        CHECK_EQ(c.shown_pixels(), 0);
+        c = learned;
+        wheel(c, 4000);
+        CHECK_TRUE(!c.OnFrameUpdated(4010, prev_fb.data(), curr_fb.data(), kW, kH, kStride, {12,12,4,4}));
+        CHECK_TRUE(c.state().preview);
+        const int sampled = c.shown_pixels();
+        c.OnPresented();
+        CHECK_TRUE(reply(c, 4020, half));
+        CHECK_EQ(c.state().offset_y, float(24-sampled));
+        settle(c, 4020);
+        wheel(c, 5000);
+        CHECK_TRUE(!c.state().preview);
+        c = learned;
+        wheel(c, 4000);
+        CHECK_TRUE(!reply(c, 4100, prev_fb));
+        CHECK_TRUE(!c.IsAnimating());
+        wheel(c, 5000);
+        CHECK_TRUE(!c.state().preview);
+        c = learned;
+        wheel(c, 4000);
+        c.SetEnabled(false);
+        CHECK_TRUE(!c.state().preview);
+        c.SetEnabled(true);
+        wheel(c, 5000);
+        CHECK_TRUE(!c.state().preview);
+
+        // Only exact overlap justifies overriding sparse-glyph ROI trimming.
+        CHECK_TRUE(ScrollMotionInterpolator::ExactVerticalOverlap(
+            prev_fb.data(), curr_fb.data(), kW, kH, kStride, full_region, 48));
+        CHECK_TRUE(ScrollMotionInterpolator::ExactVerticalOverlap(
+            curr_fb.data(), prev_fb.data(), kW, kH, kStride, full_region, -48));
+        auto changed = curr_fb;
+        changed[kStride + 12] ^= 1;
+        CHECK_TRUE(!ScrollMotionInterpolator::ExactVerticalOverlap(
+            prev_fb.data(), changed.data(), kW, kH, kStride, full_region, 48));
+        CHECK_TRUE(!ScrollMotionInterpolator::ExactVerticalOverlap(
+            prev_fb.data(), curr_fb.data(), kW, kH, kStride, {1,0,kW,kH}, 48));
+        CHECK_TRUE(!ScrollMotionInterpolator::ExactVerticalOverlap(
+            prev_fb.data(), curr_fb.data(), kW, kH, kStride, full_region, 240));
+
+        // Don't predict on a fast source, a stale profile, a radically larger
+        // impulse or a different background. Timeout recovery must also redraw.
+        c = learned;
+        for (uint64_t t = 4000; t < 4200; t += 16) {
+            c.OnFrameUpdated(t, prev_fb.data(), prev_fb.data(), kW, kH, kStride, full_region);
+        }
+        wheel(c, 4200);
+        CHECK_TRUE(!c.state().preview);
+        c = learned;
+        wheel(c, 4000, -3);
+        CHECK_TRUE(!c.state().preview);
+        c.CancelPrediction();
+        std::vector<uint8_t> white(prev_fb.size(), 255);
+        c.NotifyVerticalWheel(4500, -1, WheelSource::RfbSteps, 160, 120, white.data(), kW, kH, kStride);
+        CHECK_TRUE(!c.state().preview);
+        c.CancelPrediction();
+        wheel(c, 125000);
+        CHECK_TRUE(!c.state().preview);
+        c = learned;
+        wheel(c, 4000);
+        c.OnPresented();
+        CHECK_TRUE(c.Advance(5700));
+        CHECK_TRUE(!c.IsAnimating() && !c.BlocksFrameGen());
+        wheel(c, 6000);
+        CHECK_TRUE(!c.state().preview);
+        c = learned;
+        wheel(c, 4000, 1);
+        c.OnPresented();
+        CHECK_TRUE(reply(c, 4100, curr_fb));
+        CHECK_EQ(c.state().offset_y, 48.0f);
+        settle(c, 4100);
+        wheel(c, 5000);
+        CHECK_TRUE(!c.state().preview);
+
+        // Even when the framebuffer cadence is low, rapid replies need no lead.
+        c = ScrollController{};
+        for (uint64_t t : {1000u, 2000u, 3000u, 4000u}) {
+            wheel(c, t);
+            CHECK_TRUE(!c.state().preview);
+            CHECK_TRUE(reply(c, t+18, curr_fb));
+            settle(c, t+18);
+        }
+    }
 
     // 1. Exact positive and negative vertical scroll detection
     const int dy_down = ScrollMotionInterpolator::DetectVerticalTranslation(
@@ -2891,9 +3379,173 @@ void TestMultiDisplayParsingAndCrop() {
     CHECK_EQ(cleared.h, static_cast<uint16_t>(0));
 }
 
+#if defined(_WIN32) && TEST_HAS_FRAME_INTERPOLATOR
+void TestWarpScrollEdges(ID3D11Device* device, ID3D11DeviceContext* context) {
+    std::cout << "[test_rfb_core] Checking predictive scroll pixels and stationary chrome on WARP...\n";
+    using Microsoft::WRL::ComPtr;
+    constexpr unsigned w = 240, h = 160;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = w;
+    desc.Height = h;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ComPtr<ID3D11Texture2D> output, readback;
+    CHECK_TRUE(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &output)));
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.BindFlags = 0;
+    CHECK_TRUE(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &readback)));
+    ComPtr<IDXGISurface> surface;
+    CHECK_TRUE(SUCCEEDED(output.As(&surface)));
+    ComPtr<ID2D1Factory> factory;
+    CHECK_TRUE(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())));
+    const auto format = D2D1::PixelFormat(desc.Format, D2D1_ALPHA_MODE_IGNORE);
+    auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT, format, 96, 96);
+    ComPtr<ID2D1RenderTarget> rt;
+    CHECK_TRUE(SUCCEEDED(factory->CreateDxgiSurfaceRenderTarget(surface.Get(), props, &rt)));
+    ComPtr<ID2D1SolidColorBrush> brush;
+    CHECK_TRUE(SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(0u), &brush)));
+
+    std::vector<uint32_t> data(w*h);
+    for (unsigned y = 0; y < h; ++y)
+        for (unsigned x = 0; x < w; ++x)
+            data[y*w + x] = (y<<16) | (x<<8) | (y^x);
+    ComPtr<ID2D1Bitmap> image;
+    const auto bitmap_props = D2D1::BitmapProperties(format);
+    CHECK_TRUE(SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(w,h), data.data(), w*4, &bitmap_props, &image)));
+    const D2D1_RECT_F rect = D2D1::RectF(0,0,w,h);
+    auto draw = [&](ID2D1Bitmap* bmp, const D2D1_RECT_F& dst, const D2D1_RECT_F& src) {
+        rt->DrawBitmap(bmp, dst, 1, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, src);
+    };
+    for (int offset : {-9, 9, -7, 7}) {
+        ScrollVisualState s{};
+        s.active = s.preview = true;
+        s.region = {20, 16, 200, 128};
+        s.offset_y = static_cast<float>(offset);
+        s.edge_rgb = 0x3A74B3u;
+        const bool with_tile = std::abs(offset)==7;
+        DocumentTiles::Edge edge;
+        if (with_tile) {
+            edge.width=200;
+            edge.rows=12;
+            edge.top=offset>0;
+            edge.bgra.resize(edge.width*edge.rows*4);
+            for (unsigned y=0;y<edge.rows;++y)
+                std::memcpy(edge.bgra.data()+y*edge.width*4, data.data()+(y+30)*w+20,edge.width*4);
+        }
+        const auto tile=UploadEdge(rt.Get(),edge);
+        CHECK_TRUE(bool(tile)==with_tile);
+        rt->BeginDraw();
+        draw(image.Get(), rect, rect);
+        DrawScrollLayers(rt.Get(), brush.Get(), image.Get(), nullptr, s, rect, rect, draw, tile.Get());
+        CHECK_TRUE(SUCCEEDED(rt->EndDraw()));
+        context->CopyResource(readback.Get(), output.Get());
+        D3D11_MAPPED_SUBRESOURCE map{};
+        CHECK_TRUE(SUCCEEDED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &map)));
+        unsigned errors = 0;
+        for (unsigned y = 0; y < h; ++y) {
+            const auto* row = reinterpret_cast<const uint32_t*>(
+                static_cast<const uint8_t*>(map.pData) + y*map.RowPitch);
+            for (unsigned x = 0; x < w; ++x) {
+                uint32_t expected = data[y*w + x];
+                if (x >= 20 && x < 220 && y >= 16 && y < 144) {
+                    const int src_y = static_cast<int>(y)-offset;
+                    expected = src_y < 16 || src_y >= 144 ? s.edge_rgb : data[src_y*w + x];
+                    if (with_tile && (src_y<16 || src_y>=144)) {
+                        const int tile_y = src_y<16 ? 12+src_y-16 : src_y-144;
+                        expected=data[(tile_y+30)*w+x];
+                    }
+                }
+                if ((row[x] & 0xffffffu) != expected) ++errors;
+            }
+        }
+        context->Unmap(readback.Get(), 0);
+        CHECK_EQ(errors, 0u);
+        CHECK_EQ(brush->GetColor().r, 0.0f);
+    }
+
+    std::cout << "[test_rfb_core] Checking cached window bounds and live handover on WARP...\n";
+    ComPtr<IDWriteFactory> write_factory;
+    CHECK_TRUE(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                             reinterpret_cast<IUnknown**>(write_factory.GetAddressOf()))));
+    ComPtr<IDWriteTextFormat> font;
+    CHECK_TRUE(SUCCEEDED(write_factory->CreateTextFormat(L"Segoe UI",nullptr,DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,12,L"ko-KR",&font)));
+    GpuAppSwitch cache;
+    constexpr Rect bounds{20,16,200,128};
+    const AppWindow a{1,1,1,bounds}, b{2,2,1,bounds};
+    CHECK_TRUE(!CopyAppWindow(rt.Get(),image.Get(),{50,16,200,128}));
+    uint64_t t=100, gen=1;
+    cache.Observe(a,t,gen);
+    for (int i=0;i<5;i++) {
+        cache.Begin(SwitchIntent::OutsideClick,t+=150,gen,[&](Rect region){
+            return CopyAppWindow(rt.Get(),image.Get(),region);
+        });
+        cache.Observe(i%2 ? a : b,t+=5,gen);
+        if (i!=4) cache.Observe(i%2 ? a : b,t+=5,++gen);
+    }
+    CHECK_TRUE(cache.visible() && cache.image()->GetPixelSize().width==bounds.w);
+    const auto color = brush->GetColor();
+    const auto align = font->GetTextAlignment();
+    for (bool preview : {true,false}) {
+        if (!preview) cache.OnPixels(++gen);
+        rt->BeginDraw();
+        rt->Clear(D2D1::ColorF(0x334455u));
+        CHECK_EQ(DrawAppPreview(rt.Get(),brush.Get(),font.Get(),cache,rect,rect),preview);
+        CHECK_TRUE(SUCCEEDED(rt->EndDraw()));
+        context->CopyResource(readback.Get(),output.Get());
+        D3D11_MAPPED_SUBRESOURCE map{};
+        CHECK_TRUE(SUCCEEDED(context->Map(readback.Get(),0,D3D11_MAP_READ,0,&map)));
+        unsigned errors = 0, marked = 0;
+        for (unsigned y=0;y<h;y++) {
+            const auto* row = reinterpret_cast<const uint32_t*>(
+                static_cast<const uint8_t*>(map.pData)+y*map.RowPitch);
+            for (unsigned x=0;x<w;x++) {
+                const bool window = preview && b.contains(x,y);
+                const uint32_t expected = window ? data[y*w+x] : 0x334455u;
+                if ((row[x] & 0xffffffu) != expected) {
+                    if (window && x>=128 && y<40) ++marked;
+                    else ++errors;
+                }
+            }
+        }
+        context->Unmap(readback.Get(),0);
+        CHECK_EQ(errors,0u);
+        CHECK_EQ(marked>0,preview);
+        CHECK_EQ(brush->GetColor().r,color.r);
+        CHECK_EQ(font->GetTextAlignment(),align);
+    }
+}
+
+void TestWarpPipeline() {
+    std::cout << "[test_rfb_core] Initializing D3D11 WARP and FrameGen shaders...\n";
+    ID3D11Device* device = nullptr;
+    ID3D11DeviceContext* context = nullptr;
+    const HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+        &device, nullptr, &context);
+    CHECK_TRUE(SUCCEEDED(hr));
+    TestWarpScrollEdges(device, context);
+    {
+        mac_mirror::D3DFrameInterpolator pipeline;
+        const bool ready = pipeline.Initialize(device, context, true);
+        pipeline.Shutdown();
+        context->Release();
+        device->Release();
+        CHECK_TRUE(ready);
+    }
+}
+#endif
+
 }  // namespace
 
 int main() {
+#if defined(_WIN32) && TEST_HAS_FRAME_INTERPOLATOR
+    if (std::getenv("MAC_MIRROR_TEST_WARP")) {
+        TestWarpPipeline();
+    }
+#endif
     std::cout << "[test_rfb_core] Running SOCKS5 framing tests...\n";
     TestSocks5Framing();
 
@@ -2910,6 +3562,7 @@ int main() {
     TestKeyMapClipboardAndCliOptions();
 
     std::cout << "[test_rfb_core] Running Wheel-Scroll Translation Interpolator tests...\n";
+    TestAppSwitch();
     TestScrollMotionInterpolator();
 
     std::cout << "[test_rfb_core] Running Frame-Gen CLI/Prefs, Pacer & Neural Flow tests...\n";

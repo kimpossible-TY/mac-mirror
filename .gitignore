@@ -10,3 +10,7 @@ __pycache__/
 *.exe
 *.sha256
 .DS_Store
+*.mmlearn
+*.mmmodel
+learning.key
+mac-mirror-learning.key

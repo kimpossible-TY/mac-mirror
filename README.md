@@ -46,7 +46,7 @@ irm https://raw.githubusercontent.com/kimpossible-TY/mac-mirror/main/install.ps1
 
 What the installer does:
 1. Extracts userspace Tailscale (`tailscale.exe`, `tailscaled.exe`) to `%LOCALAPPDATA%\Programs\tailscale`.
-2. Downloads and SHA-256 verifies `mac-mirror-viewer.exe` from GitHub Release `v1.1.4` into `%LOCALAPPDATA%\Programs\mac-mirror` (falling back to TigerVNC 1.16.2 if unavailable).
+2. Downloads and SHA-256 verifies `mac-mirror-viewer.exe` from the latest GitHub release into `%LOCALAPPDATA%\Programs\mac-mirror` (falling back to TigerVNC 1.16.2 if unavailable).
 3. Installs `mac_vnc_tunnel.py` and registers `mac-mirror` and `mac-mirror-stop` in your PowerShell profile and `PATH`.
 4. Starts userspace `tailscaled`, signs in to Tailscale if needed, auto-detects your online macOS peer, and launches `mac-mirror-viewer.exe`.
 
@@ -87,10 +87,101 @@ Download `install.ps1` locally to pass parameters:
 3. On Windows, run `mac-mirror`. It automatically finds your online `macOS` peer in `tailscale status --json` and connects to port `5900` over Tailscale's local SOCKS5 proxy.
 4. *(Optional — Recommended for pixel-exact Magic Typing & automatic password-field / Korean-English sync)* Build & run `mac-mirror-helper` on your Mac:
    ```bash
-   swiftc -O mac_mirror_helper/mac_mirror_helper.swift -o mac_mirror_helper/mac-mirror-helper
+   ./mac_mirror_helper/build.sh mac_mirror_helper/mac-mirror-helper
    ./mac_mirror_helper/mac-mirror-helper --prompt-permission
    ```
-   Grant Accessibility permission once when prompted. The helper listens on TCP port `5901` (Tailscale/LAN/localhost only) and transmits **only** cursor/box geometry, font metadata, secure-field status, and `"ko"`/`"en"` language — never typed text or passwords. If the helper is not running, the viewer automatically falls back to client-side I-beam + blinking caret detection.
+   Grant Accessibility permission once when prompted. The helper listens on TCP port `5901` (Tailscale/LAN/localhost by default). Its context messages contain display and text geometry, font and input metadata, secure-field status, and temporary numbers for the foreground app and window along with its bounds. The numbers are zero in secure fields. Context messages omit app names, process IDs, document titles and typed text. Clipboard sync uses separate messages. Without the helper, the viewer uses client-side I-beam and blinking caret detection.
+
+### Persistent learning and storage
+
+Run `bash mac_mirror_helper/install_launchagent.sh` to install the login helper
+and **mac-mirror 설정** under the current user's Applications folder. Open
+the settings app, choose a local folder or an external SSD, and enable
+learning. Automatic backup is a separate option. Choose a local Google
+Drive sync folder for backup. Both options are off on a fresh install.
+The helper needs Accessibility and access to the chosen folders in its
+own login session. Running a permission check in Terminal alone does not
+verify login-service access.
+
+The helper keeps a private key and settings in
+`~/Library/Application Support/mac-mirror`. It writes authenticated,
+encrypted numeric batches to `Learning-v1` under the primary folder and
+copies them to `Datasets-v1` under the backup folder. The training files
+exclude screen images, text, URLs, paths, window titles and app names.
+App-specific pseudonyms and their order still reveal activity patterns.
+Export a recovery key to a separate safe location before relying on the
+backup. See the [Korean setup, recovery and Colab guide](tools/learning/README.md).
+
+### Personalized app switching
+
+The Windows viewer in this checkout enables `--predictive-switch auto` for the
+current connection. It requires the matching Mac helper with Accessibility
+access. With an older or unavailable helper the viewer waits for RFB as usual.
+The release pinned by the installer predates these options. To compare the same
+new viewer with and without app previews, run one command at a time.
+
+```powershell
+python .\mac_vnc_tunnel.py --connect --viewer .\mac-mirror-viewer.exe --predictive-switch auto
+python .\mac_vnc_tunnel.py --connect --viewer .\mac-mirror-viewer.exe --predictive-switch off
+```
+
+The viewer observes remote Command+Tab (Ctrl+Tab with the default key swap),
+the reverse shortcut and left clicks outside the foreground window. It learns
+the last 32 confirmed transitions in memory, separately by gesture. It uses
+the previous and current app when possible, falling back to the current app.
+A candidate needs at least two observations and 75% support. The viewer never
+opens an app on its own.
+
+On a switch gesture the viewer may copy the outgoing window rectangle from
+the received framebuffer. A preview requires confirmation from the Mac of
+the predicted app, exact window and unchanged bounds. The rectangle must
+fit on the main display and within the selected view. Other windows, tabs,
+notifications and unsaved edits may have changed since capture. Treat the
+small **이전 화면** label as a reminder that the image may be stale. The
+viewer discards a preview on the next RFB frame, new input or after 650 ms.
+If pixels arrive first, it keeps them. This affects perceived response time,
+not the network or remote app startup time.
+
+The cache holds up to six window images in Direct2D memory, one per app,
+with a 96 MiB pixel budget and 30-second lifetime. It can contain sensitive
+visible text. The viewer drops images and transition history on focus loss,
+helper loss, reported secure input, display reset or disconnect. It writes
+neither to disk. A separately enabled Mac learner can supply a prior when
+the viewer lacks two local votes. The prior must match a known window
+from this session. A fully visible, non-overlapping prior window can
+receive one bounded RFB refresh per dwell, up to 2,097,152 pixels. There
+is no offscreen window capture. Use `--predictive-switch off` to disable
+the window cache. With both prediction flags off the viewer also stops
+requesting personal learning. Disable learning in Mac settings to stop
+recording across all viewers.
+
+### Personalized scroll prediction
+
+The viewer in this checkout defaults to `--predictive-scroll auto`. Use
+`--predictive-scroll off` to compare with the original glide after each remote
+update. The flag is independent of `--frame-gen` and applies to this launch.
+Use the new viewer and launcher together. The release pinned by the installer
+predates this feature.
+
+After three consistent vertical wheel responses, the viewer estimates how
+many framebuffer pixels a wheel step or helper pixel moves in the current
+document. It learns the delay and displacement with an exponential moving
+average, keeping up to 16 profiles in memory for this connection. The updated
+helper distinguishes similar apps. Older helpers and RFB-only sessions use
+the background color and scroll region, so similar-looking views can share
+a profile. No extra model download or saved screen history is required.
+When the Mac has a stable per-source median, one fresh matching observation
+within 15% can enable prediction earlier. A short-lived map of exiting
+rows supports reverse scrolls in the same window. The map uses up to 8 MiB
+of memory and requires exact overlapping pixels. Entries expire after
+15 seconds. Any unknown edge falls back to the local paper color.
+
+While waiting for the Mac, the viewer can move existing text by up to 55%
+of the estimate, rounded and capped at 48 pixels and about 1/14 of the
+viewport. A narrow strip of background may be visible until new rows arrive.
+It reconciles the last displayed offset with the actual motion. A missing
+reply returns the preview to rest. Fast connections, low confidence,
+ambiguous bursts and helper-reported secure fields restrict prediction.
 
 ---
 
@@ -106,6 +197,8 @@ Download `install.ps1` locally to pass parameters:
 | `--frame-gen <off\|flow\|neural>` | Override GPU frame generation mode (default: `neural`). |
 | `--cursor-scale <1.0..4.0>` | Local vector macOS cursor size (default: `1.8`). |
 | `--scroll-speed <0.5..5.0>` | User-configurable scroll speed multiplier (default: `2.0`). |
+| `--predictive-switch <auto\|off>` | Preview a confirmed app window from the in-memory cache (default `auto`) or disable caching and learning (`off`). |
+| `--predictive-scroll <auto\|off>` | Learn vertical motion in memory (default `auto`) or use the original glide (`off`). |
 | `--windowed` | Start in windowed mode instead of borderless fullscreen. |
 | `--force-tigervnc` | Use local TCP forwarder (`127.0.0.1:15900`) + TigerVNC fallback. |
 | `--status` | Show Tailscale, resolved Mac peer, tunnel, and viewer status. |
@@ -168,3 +261,11 @@ The embedded weights in `mac_mirror_viewer/win_ui/neural_flow_weights.h` are gen
 ## License
 
 MIT License — Copyright (c) 2026 kimpossible-TY. See [LICENSE](LICENSE).
+
+## On-demand Windows testing
+
+Run `bash tools/windows-ci/run.sh PROJECT_ID` against a configured Google Cloud
+project for a temporary Windows Server VM, viewer CLI checks and C++ tests
+with D3D11 WARP. Cloud charges apply. See [setup and scope](tools/windows-ci/README.md).
+For a paired Windows L4 comparison against two local Mac test documents, run
+`bash tools/windows-ci/live/run.sh PROJECT_ID scroll` on the Mac.

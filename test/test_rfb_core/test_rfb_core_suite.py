@@ -93,6 +93,7 @@ class TestRfbCoreSuite(unittest.TestCase):
                 "-ld3d11",
                 "-ldxgi",
                 "-ld2d1",
+                "-ldwrite",
                 "-luuid",
                 "-o",
                 str(exe_path),
@@ -230,6 +231,7 @@ class TestRfbCoreSuite(unittest.TestCase):
                     "-ld3d11",
                     "-ldxgi",
                     "-ld2d1",
+                    "-ldwrite",
                     "-luuid",
                     "-o",
                     str(exe_path),
@@ -260,6 +262,7 @@ class TestRfbCoreSuite(unittest.TestCase):
                     "d3d11.dll",
                     "dxgi.dll",
                     "d2d1.dll",
+                    "dwrite.dll",
                 }
                 for dll in dlls:
                     self.assertTrue(

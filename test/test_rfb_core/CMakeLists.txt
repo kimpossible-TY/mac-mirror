@@ -34,7 +34,7 @@ target_include_directories(test_rfb_core PRIVATE
 
 if(WIN32)
     target_compile_definitions(test_rfb_core PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
-    target_link_libraries(test_rfb_core PRIVATE ws2_32 bcrypt d3d11 dxgi d2d1 uuid)
+    target_link_libraries(test_rfb_core PRIVATE ws2_32 bcrypt d3d11 dxgi d2d1 dwrite uuid)
     if(MINGW)
         target_link_options(test_rfb_core PRIVATE -static -static-libgcc -static-libstdc++)
     endif()

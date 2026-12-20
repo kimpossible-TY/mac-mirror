@@ -286,6 +286,8 @@ public:
     virtual void SetQualityMode(QualityMode mode) = 0;
     virtual QualityMode GetQualityMode() const noexcept = 0;
     virtual void RequestFullRefresh() = 0;
+    // Opportunistic refresh of an already visible window, never a display change.
+    virtual void RequestVisibleRefresh(Rect bounds) { (void)bounds; }
 
     // Restricts FramebufferUpdateRequest (FBUR) to a sub-rectangle of the framebuffer
     // (e.g., a single display in a multi-monitor setup). Pass empty Rect (w == 0 || h == 0)

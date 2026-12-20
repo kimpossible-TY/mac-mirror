@@ -107,6 +107,7 @@ private:
     TextHelperClient helper_client_;
     MagicTextOverlayEngine magic_overlay_;
     bool last_helper_connected_ = false;
+    uint64_t last_learning_lease_ = 0;
 
     // Main-display crop state (populated by mac-mirror-helper when Mac has multiple displays)
     RemoteTextContext last_display_ctx_{};
@@ -164,6 +165,7 @@ private:
     bool mouse_in_window_ = true;
     bool mouse_initialized_ = false;
     uint8_t remote_button_mask_ = 0;
+    bool app_chooser_open_ = false;
     ScrollWheelAccumulator wheel_accum_v_;
     ScrollWheelAccumulator wheel_accum_h_;
 

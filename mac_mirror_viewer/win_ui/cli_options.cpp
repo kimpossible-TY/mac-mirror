@@ -431,6 +431,15 @@ bool ParseCommandLineArgs(const std::vector<std::string>& args, AppOptions* opti
             }
             options->prefs.cursor_scale = ClampCursorScale(s);
             options->cursor_scale_set = true;
+        } else if (flag == "--predictive-scroll" || flag == "--predictive-switch") {
+            std::string val;
+            if (!consume_value(&val)) return false;
+            if (val != "auto" && val != "off") {
+                options->error_message = "Invalid " + flag + " (expected auto|off)";
+                return false;
+            }
+            if (flag == "--predictive-switch") options->predictive_switch = val == "auto";
+            else options->predictive_scroll = val == "auto";
         } else if (flag == "--scroll-speed") {
             std::string val;
             if (!consume_value(&val)) return false;
@@ -493,6 +502,8 @@ std::string FormatUsageText() {
            "  --socks5 <host:port>       Optional SOCKS5 proxy (e.g. 127.0.0.1:1055)\n"
            "  --cursor-scale <1.0..4.0>  Vector macOS cursor scale (default: 1.8)\n"
            "  --scroll-speed <0.5..5.0>  Scroll speed multiplier (default: 2.0)\n"
+           "  --predictive-scroll <mode> auto | off (default: auto, session only)\n"
+           "  --predictive-switch <mode> auto | off (default: auto, session only)\n"
            "  --quality <mode>           adaptive | sharp | turbo (default: turbo)\n"
            "  --frame-gen <mode>         off | flow | neural (default: neural)\n"
            "  --windowed                 Start in windowed mode instead of borderless fullscreen\n"

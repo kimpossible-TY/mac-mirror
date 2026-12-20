@@ -32,6 +32,14 @@ struct RemoteDisplayInfo {
 
 // Non-sensitive Accessibility & Input Source metadata received from mac-mirror-helper.
 struct RemoteTextContext {
+    uint32_t scroll_context = 0;  // Anonymous helper-local app number. Zero for legacy helpers.
+    bool learning = false;
+    uint32_t switch_prior = 0;
+    uint32_t visible_prior = 0;
+    uint32_t step_gain_milli = 0, pixel_gain_milli = 0;
+    uint32_t switch_window = 0;
+    float switch_x = 0, switch_y = 0, switch_w = 0, switch_h = 0;
+    uint64_t connection_epoch = 0;
     bool connected = false;
     bool ax_trusted = true;  // Default true for legacy v1 payloads without ax_trusted field
     bool editable = false;
@@ -116,6 +124,8 @@ public:
     // Sends a native pixel-unit scroll command to mac-mirror-helper (CGEvent scrollWheelEvent).
     // Returns true if transmitted over an active helper connection, false to fall back to RFB wheel clicks.
     bool SendScrollPixels(int32_t dy, int32_t dx);
+    bool SendLearningLease(bool active);
+    bool SendWheelFeedback(uint32_t app, int source, int units, int dy, int latency);
 
     // Registers callback invoked on worker thread when Mac NSPasteboard changes.
     void SetClipboardCallback(std::function<void(const std::string& utf8_text)> cb);
@@ -146,6 +156,7 @@ private:
     mutable std::mutex ctx_mutex_;
     RemoteTextContext ctx_{};
     uint64_t seq_counter_ = 0;
+    uint64_t connection_epoch_ = 0;
 
     std::mutex cb_mutex_;
     std::function<void(const std::string& utf8_text)> clipboard_cb_;

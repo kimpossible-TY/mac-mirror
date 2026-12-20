@@ -1,0 +1,16 @@
+{
+  "schema_version":1,"stage":"design","target_surface":"mixed",
+  "project_id":"mac-mirror","plan_id":"mac-l4-v1","task_id":"mac-l4",
+  "features":[
+    {"id":"connect","required_modes":["automated_test"]},
+    {"id":"switch","required_modes":["native_interaction"]},
+    {"id":"scroll","required_modes":["native_interaction"]},
+    {"id":"neural","required_modes":["automated_test"]}
+  ],
+  "cases":[
+    {"id":"rfb","feature_id":"connect","task_ref":"mac-l4","role":"tester","mode":"automated_test","preconditions":["L4 VM and Mac IAP client"],"steps":["Connect Mac fixture to Windows RfbSession via IAP"],"expected":["Sharp 640x400 frames are decoded"]},
+    {"id":"tab","feature_id":"switch","task_ref":"mac-l4","role":"tester","mode":"native_interaction","preconditions":["Two native readers"],"steps":["Send six Tab requests from Windows"],"expected":["Alternate frontmost reader verified by AppKit and changed pixels"]},
+    {"id":"wheel","feature_id":"scroll","task_ref":"mac-l4","role":"tester","mode":"native_interaction","preconditions":["Reader in foreground"],"steps":["Send 24 wheel events over RFB"],"expected":["Each scroll moves text by 48 pixels on both ends"]},
+    {"id":"timestamps","feature_id":"neural","task_ref":"mac-l4","role":"tester","mode":"automated_test","preconditions":["NVIDIA L4 D3D11 device"],"steps":["Synthesize each received pair with Neural"],"expected":["30 valid GPU timestamps and non-null output bitmaps"]}
+  ]
+}

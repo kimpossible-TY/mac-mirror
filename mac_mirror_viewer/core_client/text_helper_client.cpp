@@ -253,9 +253,35 @@ bool ParseRemoteTextContextJson(const std::string& json_line, RemoteTextContext*
     RemoteTextContext parsed{};
     parsed.connected = true;
 
-    (void)ExtractBool(json_line, "ax_trusted", &parsed.ax_trusted);
+    const bool trust_known = ExtractBool(json_line, "ax_trusted", &parsed.ax_trusted);
     (void)ExtractBool(json_line, "editable", &parsed.editable);
-    (void)ExtractBool(json_line, "secure", &parsed.secure);
+    const bool secure_known = ExtractBool(json_line, "secure", &parsed.secure);
+    float context = 0;
+    if (!parsed.secure && ExtractFloat(json_line, "scroll_context", &context) &&
+        context > 0 && context < 16777216.0f && std::floor(context) == context) {
+        parsed.scroll_context = static_cast<uint32_t>(context);
+    }
+    float window = 0;
+    if (parsed.scroll_context && trust_known && parsed.ax_trusted && secure_known && !parsed.secure &&
+        ExtractFloat(json_line, "switch_window", &window) && window > 0 && window < 16777216.0f &&
+        std::floor(window) == window &&
+        ExtractFloat(json_line, "switch_x", &parsed.switch_x) && ExtractFloat(json_line, "switch_y", &parsed.switch_y) &&
+        ExtractFloat(json_line, "switch_w", &parsed.switch_w) && ExtractFloat(json_line, "switch_h", &parsed.switch_h) &&
+        parsed.switch_w > 0 && parsed.switch_h > 0) {
+        parsed.switch_window = static_cast<uint32_t>(window);
+        if (ExtractBool(json_line, "learning", &parsed.learning) && parsed.learning) {
+            auto positive = [&](const char* key, float upper) -> uint32_t {
+                float n = 0;
+                return ExtractFloat(json_line,key,&n) && n > 0 && n <= upper && n == std::floor(n)
+                    ? static_cast<uint32_t>(n) : 0;
+            };
+            parsed.switch_prior = positive("switch_prior",16777215.f);
+            if (parsed.switch_prior == parsed.scroll_context) parsed.switch_prior = 0;
+            if (parsed.switch_prior) parsed.visible_prior = positive("visible_prior",16777215.f);
+            parsed.step_gain_milli = positive("step_gain_milli",4096000.f);
+            parsed.pixel_gain_milli = positive("pixel_gain_milli",4096000.f);
+        }
+    }
     (void)ExtractBool(json_line, "multiline", &parsed.multiline);
     (void)ExtractBool(json_line, "has_selection", &parsed.has_selection);
     (void)ExtractString(json_line, "role", &parsed.role);
@@ -541,6 +567,19 @@ bool TextHelperClient::SendToggleLanguage() {
     return transport_.SendAll(kCmd, sizeof(kCmd) - 1u);
 }
 
+bool TextHelperClient::SendLearningLease(bool active) {
+    const std::string cmd = active ? "{\"cmd\":\"learn_open\"}\n" : "{\"cmd\":\"learn_close\"}\n";
+    return IsConnected() && transport_.SendAll(cmd.data(), cmd.size());
+}
+
+bool TextHelperClient::SendWheelFeedback(uint32_t app, int source, int units, int dy, int latency) {
+    if (!app || !IsConnected()) return false;
+    const auto cmd = "{\"cmd\":\"learn_wheel\",\"ctx\":" + std::to_string(app) +
+        ",\"source\":" + std::to_string(source) + ",\"units\":" + std::to_string(units) +
+        ",\"dy\":" + std::to_string(dy) + ",\"latency\":" + std::to_string(latency) + "}\n";
+    return transport_.SendAll(cmd.data(), cmd.size());
+}
+
 bool TextHelperClient::SendScrollPixels(int32_t dy, int32_t dx) {
     if (!connected_.load(std::memory_order_acquire)) {
         return false;
@@ -608,6 +647,7 @@ void TextHelperClient::WorkerMain(std::string host, uint16_t port, std::string s
         }
 
         backoff_ms = 1200;
+        ++connection_epoch_;
         connected_.store(true, std::memory_order_release);
         line_buf.clear();
 
@@ -640,6 +680,10 @@ void TextHelperClient::WorkerMain(std::string host, uint16_t port, std::string s
                         if (ParseRemoteTextContextJson(line_buf, &parsed)) {
                             std::lock_guard<std::mutex> lk(ctx_mutex_);
                             parsed.seq = ++seq_counter_;
+                            // Do not reuse a cache across a password prompt or a loss of
+                            // accessibility, even if the UI missed that intermediate update.
+                            if (ctx_.switch_window && !parsed.switch_window) ++connection_epoch_;
+                            parsed.connection_epoch = connection_epoch_;
                             parsed.updated_steady_ms = SteadyNowMs();
                             ctx_ = std::move(parsed);
                         }

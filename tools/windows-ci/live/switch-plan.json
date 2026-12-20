@@ -1,0 +1,16 @@
+{
+  "schema_version":1,"stage":"design","target_surface":"mixed",
+  "project_id":"mac-mirror","plan_id":"mac-switch-l4-v1","task_id":"predictive-switch",
+  "features":[
+    {"id":"keyboard","required_modes":["native_interaction"]},
+    {"id":"pointer","required_modes":["native_interaction"]},
+    {"id":"prediction","required_modes":["automated_test"]},
+    {"id":"pixels","required_modes":["automated_test"]}
+  ],
+  "cases":[
+    {"id":"tab","feature_id":"keyboard","task_ref":"predictive-switch","role":"tester","mode":"native_interaction","preconditions":["Three native AppKit documents and a Windows L4 over IAP"],"steps":["Send ten RFB Command+Tab chords and verify focus using macOS Accessibility"],"expected":["Both readers alternate with stable app and window identities, starting cold"]},
+    {"id":"click","feature_id":"pointer","task_ref":"predictive-switch","role":"tester","mode":"native_interaction","preconditions":["Independent helper and pixel channels"],"steps":["Send 32 clicks in a three-app pattern with an unexpected choice and three edits, then two delayed controls"],"expected":["All pointer targets match the foreground fixture and decoded checksums"]},
+    {"id":"safety","feature_id":"prediction","task_ref":"predictive-switch","role":"tester","mode":"automated_test","preconditions":["Cold in-memory predictor and two D2D surfaces"],"steps":["Check cached previews for matched identities, the incorrect prediction, late metadata and delayed frame"],"expected":["At least one early exact preview, no unconfirmed previews, no frame-first rollback, expiry observed"]},
+    {"id":"compare","feature_id":"pixels","task_ref":"predictive-switch","role":"tester","mode":"automated_test","preconditions":["NVIDIA L4 GPU readback"],"steps":["Compare both modes on identical decoded inputs, independently validating Mac RGB and previous window contents"],"expected":["All 88 final switch readbacks match and both forced delay controls are excluded from performance statistics"]}
+  ]
+}

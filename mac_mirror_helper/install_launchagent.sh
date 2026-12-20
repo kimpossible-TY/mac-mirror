@@ -20,12 +20,13 @@ fi
 mkdir -p "${BIN_DIR}" "${LOG_DIR}" "${PLIST_DIR}"
 
 TMP_BIN="$(mktemp "${BIN_DIR}/.mac-mirror-helper.XXXXXX")"
-trap 'find "${BIN_DIR}" -maxdepth 1 -name ".mac-mirror-helper.*" -delete 2>/dev/null || true' EXIT
+trap 'rm -f "$TMP_BIN"' EXIT
 
 echo "Building ${SRC_FILE} -> ${INSTALL_BIN}..."
-swiftc -O "${SRC_FILE}" -o "${TMP_BIN}"
+"${SCRIPT_DIR}/build.sh" "${TMP_BIN}"
 chmod 755 "${TMP_BIN}"
 mv -f "${TMP_BIN}" "${INSTALL_BIN}"
+"${SCRIPT_DIR}/install_settings.sh" "${INSTALL_BIN}"
 
 cat > "${PLIST_PATH}" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

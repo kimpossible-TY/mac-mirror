@@ -1,0 +1,16 @@
+{
+  "schema_version":1,"stage":"design","target_surface":"mixed",
+  "project_id":"mac-mirror","plan_id":"mac-scroll-l4-v1","task_id":"predictive-scroll",
+  "features":[
+    {"id":"switch","required_modes":["native_interaction"]},
+    {"id":"scroll","required_modes":["native_interaction"]},
+    {"id":"anticipation","required_modes":["automated_test"]},
+    {"id":"settle","required_modes":["automated_test"]}
+  ],
+  "cases":[
+    {"id":"tab","feature_id":"switch","task_ref":"predictive-scroll","role":"tester","mode":"native_interaction","preconditions":["Two foreground AppKit test readers, IAP to Windows L4"],"steps":["Send Tab from Windows RfbSession after every five wheel inputs"],"expected":["Sixteen focus switches are confirmed by AppKit and new pixels, without previews on switches"]},
+    {"id":"wheel","feature_id":"scroll","task_ref":"predictive-scroll","role":"tester","mode":"native_interaction","preconditions":["Sharp 640x400 RFB session"],"steps":["Scroll both native documents in both directions with two gains, drift and a shorter reply, with CopyRect and full updates"],"expected":["All 80 signed translations agree between native view and Windows detector"]},
+    {"id":"lead","feature_id":"anticipation","task_ref":"predictive-scroll","role":"tester","mode":"automated_test","preconditions":["NVIDIA L4, cold controllers for each phase"],"steps":["Render off and auto on each identical input and decoded response, sampling interior pixel changes by GPU readback"],"expected":["Both profiles start cold, auto produces early motion after training, no opposite or unbounded previews, no early motion in off"]},
+    {"id":"converge","feature_id":"settle","task_ref":"predictive-scroll","role":"tester","mode":"automated_test","preconditions":["GPU readback after both controllers settle"],"steps":["Compare all final RGB pixels with the decoded Mac view for every action"],"expected":["No final RGB mismatches on either path, including shorter moves and direction reversals"]}
+  ]
+}

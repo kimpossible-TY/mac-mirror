@@ -116,6 +116,16 @@ public:
 
     void CancelPendingTap() noexcept { right_alt_tap_candidate_ = false; }
 
+    bool IsRemoteAppSwitch(uint32_t vk, const KeyModifierState& mods) const noexcept {
+        return vk == win_vk::kTab && !mods.alt &&
+            (swap_ctrl_cmd_ ? mods.ctrl && !mods.win : mods.win && !mods.ctrl);
+    }
+
+    bool IsCommandKey(uint32_t vk) const noexcept {
+        return swap_ctrl_cmd_ ? (vk == win_vk::kControl || vk == win_vk::kLControl || vk == win_vk::kRControl)
+                              : (vk == win_vk::kLWin || vk == win_vk::kRWin);
+    }
+
     bool IsRemotePasteShortcut(uint32_t vk, const KeyModifierState& mods) const noexcept {
         if (vk != 'V') return false;
         const bool alt_ok = !mods.alt || mods.shift;
@@ -473,6 +483,10 @@ class Win32KeyMapper {
 public:
     void SetSwapCtrlCmd(bool swap) noexcept { engine_.SetSwapCtrlCmd(swap); }
     bool swap_ctrl_cmd() const noexcept { return engine_.swap_ctrl_cmd(); }
+    bool IsRemoteAppSwitch(WPARAM vk) const noexcept {
+        return engine_.IsRemoteAppSwitch(static_cast<uint32_t>(vk), QueryModifiers());
+    }
+    bool IsCommandKey(WPARAM vk) const noexcept { return engine_.IsCommandKey(static_cast<uint32_t>(vk)); }
 
     void CancelPendingTap() noexcept { engine_.CancelPendingTap(); }
 

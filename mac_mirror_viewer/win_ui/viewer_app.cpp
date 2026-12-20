@@ -62,6 +62,8 @@ void EnableDarkTitleBar(HWND hwnd) {
 }  // namespace
 
 ViewerApp::ViewerApp(AppOptions options) : options_(std::move(options)) {
+    renderer_.SetPredictiveScroll(options_.predictive_scroll);
+    renderer_.SetPredictiveSwitch(options_.predictive_switch);
     active_config_.host = options_.host;
     active_config_.port = options_.port;
     active_config_.socks5_proxy = options_.socks5_proxy;
@@ -291,6 +293,7 @@ void ViewerApp::SetCursorScaleFromSliderX(float client_x) {
 }
 
 void ViewerApp::AdjustScrollSpeed(float delta) {
+    renderer_.CancelScrollPrediction();
     const float next = std::round(ClampScrollSpeed(options_.prefs.scroll_speed + delta) * 10.0f) / 10.0f;
     options_.prefs.scroll_speed = next;
     PersistUiPrefs();
@@ -304,6 +307,7 @@ void ViewerApp::AdjustScrollSpeed(float delta) {
 }
 
 void ViewerApp::SetScrollSpeedFromSliderX(float client_x) {
+    renderer_.CancelScrollPrediction();
     const RectF& tr = hit_regions_.hud_scroll_slider_track;
     if (tr.width() <= 1.0f) return;
     const float t = std::clamp((client_x - tr.left) / tr.width(), 0.0f, 1.0f);
@@ -366,6 +370,7 @@ void ViewerApp::RecomputeActiveDisplayCrop(uint32_t fb_w, uint32_t fb_h) {
         next_crop.w != active_display_crop_.w || next_crop.h != active_display_crop_.h) {
         active_display_crop_ = next_crop;
         renderer_.ResetScrollAnimation();
+        renderer_.ResetAppSwitch();
         if (session_) {
             session_->SetUpdateRegion(active_display_crop_);
         }
@@ -378,6 +383,8 @@ void ViewerApp::SyncRemoteDisplays(const RemoteTextContext& helper_snap, uint32_
         if (!last_display_ctx_.displays.empty() || active_display_crop_.w > 0 || active_display_crop_.h > 0) {
             last_display_ctx_ = RemoteTextContext{};
             active_display_crop_ = Rect{};
+            renderer_.ResetScrollAnimation();
+            renderer_.ResetAppSwitch();
             if (session_) {
                 session_->SetUpdateRegion(Rect{});
             }
@@ -425,6 +432,8 @@ void ViewerApp::ToggleMagicTyping() {
 }
 
 void ViewerApp::ToggleSwapCtrlCmd() {
+    app_chooser_open_ = false;
+    renderer_.CancelAppSwitch();
     if (session_) {
         key_mapper_.ReleaseAll(session_.get());
     }
@@ -632,6 +641,11 @@ void ViewerApp::CancelPendingAuth() {
 }
 
 void ViewerApp::StopSession() {
+    app_chooser_open_ = false;
+    renderer_.ResetScrollAnimation();
+    renderer_.ResetAppSwitch();
+    wheel_accum_v_.Reset();
+    wheel_accum_h_.Reset();
     CancelPendingAuth();
     helper_client_.SetClipboardCallback(nullptr);
     helper_client_.Stop();
@@ -1017,6 +1031,8 @@ void ViewerApp::HandleRemoteMouseMove(float x, float y) {
 
 void ViewerApp::HandleRemoteMouseButton(float x, float y, uint8_t button_bit, bool down) {
     if (down) {
+        if (renderer_.CancelScrollPrediction()) needs_render_ = true;
+        if (renderer_.CancelAppSwitch()) needs_render_ = true;
         remote_button_mask_ |= button_bit;
     } else {
         remote_button_mask_ &= static_cast<uint8_t>(~button_bit);
@@ -1029,6 +1045,13 @@ void ViewerApp::HandleRemoteMouseButton(float x, float y, uint8_t button_bit, bo
     if (MapClientToRemote(x, y, &rx, &ry)) {
         if (down) {
             if (button_bit == rfb_button::kLeft) {
+                if (options_.predictive_switch && !app_chooser_open_ && remote_button_mask_ == rfb_button::kLeft &&
+                    !magic_overlay_.active() && session_->GetState() == SessionState::Connected) {
+                    const auto now = NowMs();
+                    const auto gen = session_->GetFrameGeneration();
+                    renderer_.ObserveApp(helper_client_.GetSnapshot(1800), active_display_crop_, now, gen);
+                    renderer_.BeginAppSwitch(SwitchIntent::OutsideClick, now, gen, rx, ry);
+                }
                 magic_overlay_.OnRemoteLeftClick(rx, ry, NowMs());
             } else {
                 magic_overlay_.OnBarrier(NowMs());
@@ -1041,6 +1064,7 @@ void ViewerApp::HandleRemoteMouseButton(float x, float y, uint8_t button_bit, bo
 }
 
 void ViewerApp::HandleRemoteMouseWheel(float x, float y, int delta, bool horizontal) {
+    if (renderer_.CancelAppSwitch()) needs_render_ = true;
     if (!session_ || show_modal_) return;
     if (hud_reveal_ > 0.25f && hit_regions_.hud_pill.contains(x, y)) return;
 
@@ -1054,6 +1078,23 @@ void ViewerApp::HandleRemoteMouseWheel(float x, float y, int delta, bool horizon
     ScrollWheelAccumulator* accum = horizontal ? &wheel_accum_h_ : &wheel_accum_v_;
     const uint64_t now_ms = NowMs();
     const float scroll_speed = ClampScrollSpeed(options_.prefs.scroll_speed);
+    uint16_t rx = 0, ry = 0;
+    const bool mapped = MapClientToRemote(x, y, &rx, &ry);
+    const auto notify_wheel = [&](int units, WheelSource source) {
+        if (horizontal) {
+            renderer_.NotifyHorizontalWheel(now_ms, units);
+        } else if (!mapped || remote_button_mask_ || !hit_regions_.remote_viewport.contains(x, y) ||
+                   (GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_SHIFT) & 0x8000) ||
+                   (GetKeyState(VK_MENU) & 0x8000) || session_->GetState() != SessionState::Connected) {
+            renderer_.NotifyScrollInput(now_ms);
+        } else {
+            const auto ctx = helper_client_.GetSnapshot();
+            renderer_.SetScrollContext(ctx);
+            renderer_.NotifyVerticalWheel(now_ms, units, source, rx, ry);
+        }
+        // The first preview must not wait for kWmAppFrameReady.
+        needs_render_ = true;
+    };
 
     // Fast path: when mac-mirror-helper is connected with Accessibility permission,
     // inject native pixel-level macOS CGEvent scroll directly over port 5901 (0ms throttle,
@@ -1066,11 +1107,7 @@ void ViewerApp::HandleRemoteMouseWheel(float x, float y, int delta, bool horizon
         const int32_t dy = horizontal ? 0 : px;
         const int32_t dx = horizontal ? -px : 0;
         if (helper_client_.SendScrollPixels(dy, dx)) {
-            if (horizontal) {
-                renderer_.NotifyHorizontalWheel(now_ms, px > 0 ? 1 : -1);
-            } else {
-                renderer_.NotifyVerticalWheel(now_ms, px > 0 ? 1 : -1);
-            }
+            notify_wheel(px, WheelSource::HelperPixels);
             return;
         }
     }
@@ -1080,15 +1117,9 @@ void ViewerApp::HandleRemoteMouseWheel(float x, float y, int delta, bool horizon
     const int steps = accum->Accumulate(delta, now_ms, scroll_speed);
     if (steps == 0) return;
 
-    uint16_t rx = 0, ry = 0;
-    if (MapClientToRemote(x, y, &rx, &ry)) {
-        if (horizontal) {
-            renderer_.NotifyHorizontalWheel(now_ms, steps);
-            session_->SendWheelEvent(rx, ry, 0, steps, remote_button_mask_);
-        } else {
-            renderer_.NotifyVerticalWheel(now_ms, steps);
-            session_->SendWheelEvent(rx, ry, steps, 0, remote_button_mask_);
-        }
+    if (mapped) {
+        session_->SendWheelEvent(rx, ry, horizontal ? 0 : steps, horizontal ? steps : 0, remote_button_mask_);
+        notify_wheel(steps, WheelSource::RfbSteps);
     }
 }
 
@@ -1123,6 +1154,7 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
         }
 
         case WM_SIZE: {
+            if (wparam == SIZE_MINIMIZED) renderer_.ResetAppSwitch();
             const uint32_t w = LOWORD(lparam);
             const uint32_t h = HIWORD(lparam);
             if (w > 0 && h > 0 && wparam != SIZE_MINIMIZED) {
@@ -1177,6 +1209,9 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
         }
 
         case WM_KILLFOCUS: {
+            app_chooser_open_ = false;
+            renderer_.ResetAppSwitch();
+            renderer_.CancelScrollPrediction();
             remote_button_mask_ = 0;
             dragging_slider_ = false;
             dragging_scroll_slider_ = false;
@@ -1205,6 +1240,8 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
         }
 
         case kWmAppAuthPrompt: {
+            renderer_.ResetScrollAnimation();
+            renderer_.ResetAppSwitch();
             modal_auth_kind_ = static_cast<AuthKind>(wparam);
             show_modal_ = true;
             waiting_for_auth_input_ = true;
@@ -1248,6 +1285,8 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
                     helper_client_.Start(active_config_.host, options_.helper_port, active_config_.socks5_proxy);
                 }
             } else if (is_err || st == SessionState::Error) {
+                renderer_.ResetScrollAnimation();
+                renderer_.ResetAppSwitch();
                 show_modal_ = true;
                 waiting_for_auth_input_ = true;
                 banner_is_error_ = true;
@@ -1460,6 +1499,9 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
 
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
+            if (!KeyMapEngine::IsModifierOnlyKey(static_cast<uint32_t>(wparam)) &&
+                renderer_.CancelAppSwitch()) needs_render_ = true;
+            if (renderer_.CancelScrollPrediction()) needs_render_ = true;
             const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool alt  = (GetKeyState(VK_MENU) & 0x8000) != 0;
             const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -1570,6 +1612,19 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
                      wparam == VK_HOME || wparam == VK_END || wparam == VK_SPACE)) {
                     renderer_.NotifyScrollInput(NowMs());
                 }
+                // A second Tab while Command is held cycles the app chooser.
+                // Do not treat the chooser image as a new foreground window.
+                if (options_.predictive_switch && key_mapper_.IsRemoteAppSwitch(wparam)) {
+                    if (!app_chooser_open_ && !(lparam & (1LL << 30)) && !magic_overlay_.active() &&
+                        session_->GetState() == SessionState::Connected) {
+                        const auto now = NowMs();
+                        const auto gen = session_->GetFrameGeneration();
+                        renderer_.ObserveApp(helper_client_.GetSnapshot(1800), active_display_crop_, now, gen);
+                        renderer_.BeginAppSwitch(shift ? SwitchIntent::ReverseTab : SwitchIntent::CommandTab,
+                                                 now, gen);
+                    }
+                    app_chooser_open_ = true;
+                }
                 if (key_mapper_.IsRemotePasteShortcut(wparam)) {
                     const bool just_synced = SyncLocalClipboardToRemote(false);
                     if (just_synced && helper_client_.IsConnected()) {
@@ -1595,6 +1650,10 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
         case WM_KEYUP:
         case WM_SYSKEYUP: {
             if (!show_modal_ && session_) {
+                if (app_chooser_open_ && key_mapper_.IsCommandKey(wparam)) {
+                    app_chooser_open_ = false;
+                    renderer_.CommitAppSwitch(NowMs(), session_->GetFrameGeneration());
+                }
                 key_mapper_.HandleKeyUp(session_.get(),
                                         wparam,
                                         lparam,
@@ -1715,7 +1774,34 @@ void ViewerApp::UpdateAnimationsAndTimers(uint64_t now_ms) {
         }
 
         const RemoteTextContext helper_snap = helper_client_.GetSnapshot();
+        if (helper_snap.connected && helper_snap.learning && (options_.predictive_scroll || options_.predictive_switch)
+            && GetFocus() == hwnd_ && !IsIconic(hwnd_) && session_->GetState() == SessionState::Connected) {
+            if (!last_learning_lease_ || now_ms - last_learning_lease_ >= 2500) {
+                if (helper_client_.SendLearningLease(true)) last_learning_lease_ = now_ms;
+            }
+        } else {
+            if (last_learning_lease_) helper_client_.SendLearningLease(false);
+            last_learning_lease_ = 0;
+        }
+        if (renderer_.SetScrollContext(helper_snap)) {
+            needs_render_ = true;
+        }
         SyncRemoteDisplays(helper_snap, renderer_.remote_fb_width(), renderer_.remote_fb_height());
+        if (options_.predictive_switch) {
+            const auto helper_now = TextHelperClient::SteadyNowMs();
+            if (GetFocus() == hwnd_ && !IsIconic(hwnd_) && session_->GetState() == SessionState::Connected &&
+                helper_snap.connected && helper_now <= helper_snap.updated_steady_ms + 1800) {
+                if (renderer_.ObserveApp(helper_snap, active_display_crop_, now_ms,
+                                         session_->GetFrameGeneration())) needs_render_ = true;
+                if (helper_snap.visible_prior && !renderer_.IsScrollAnimating()) {
+                    const auto request = renderer_.PrefetchVisibleApp(now_ms);
+                    if (request.w && request.h) session_->RequestVisibleRefresh(request);
+                }
+            } else {
+                if (renderer_.WaitingForSwitch()) needs_render_ = true;
+                renderer_.ResetAppSwitch();
+            }
+        }
         magic_overlay_.UpdateHelperContext(
             helper_snap, renderer_.remote_fb_width(), renderer_.remote_fb_height(), now_ms);
         if (helper_snap.connected != last_helper_connected_) {
@@ -1790,6 +1876,12 @@ void ViewerApp::RenderNow() {
     const uint64_t now_ms = NowMs();
     renderer_.SyncFramebuffer(
         session_.get(), now_ms, &magic_overlay_, options_.prefs.frame_gen_mode, active_display_crop_);
+    const auto measured = renderer_.TakeWheelFeedback();
+    if (measured.app && last_learning_lease_ && GetFocus() == hwnd_) {
+        const auto ctx = helper_client_.GetSnapshot(1800);
+        if (ctx.connected && ctx.learning && ctx.scroll_context == measured.app && !ctx.secure)
+            helper_client_.SendWheelFeedback(measured.app, measured.source, measured.units, measured.dy, measured.latency);
+    }
     if (session_) {
         last_rendered_frame_gen_ = session_->GetFrameGeneration();
     }
@@ -1906,7 +1998,9 @@ int ViewerApp::Run(HINSTANCE hinstance) {
             std::fabs(hud_reveal_ - ((!show_modal_ && hud_wanted_) ? 1.0f : 0.0f)) > 0.004f ||
             scroll_animating || fg_animating || (!show_modal_ && magic_overlay_.active());
         DWORD wait_ms = 200;
-        if (animating) {
+        if (renderer_.WaitingForSwitch()) {
+            wait_ms = 8;
+        } else if (animating) {
             wait_ms = (scroll_animating || fg_animating) ? 8 : 14;
         } else if (pending_clipboard_retries_ > 0 || pending_local_clipboard_retries_ > 0) {
             wait_ms = 50;

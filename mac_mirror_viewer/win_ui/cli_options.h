@@ -39,6 +39,8 @@ struct AppOptions {
     std::string socks5_proxy;  // e.g. "127.0.0.1:1055"
     uint16_t helper_port = 5901;
     bool helper_enabled = true;
+    bool predictive_scroll = true;  // Launch override only. No learned state in UI prefs.
+    bool predictive_switch = true;
     UiPrefs prefs;
 
     bool cursor_scale_set = false;

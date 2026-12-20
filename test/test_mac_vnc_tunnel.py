@@ -708,6 +708,8 @@ class PeerResolutionAndOrchestrationTests(unittest.TestCase):
                 self.assertEqual(rc_default, 0)
                 self.assertNotIn("--quality", spawned[-1][0])
                 self.assertNotIn("--frame-gen", spawned[-1][0])
+                self.assertNotIn("--predictive-scroll", spawned[-1][0])
+                self.assertNotIn("--predictive-switch", spawned[-1][0])
 
                 # Explicit --quality and --frame-gen are forwarded to mac-mirror-viewer.exe
                 for fg_mode in ("off", "flow", "neural"):
@@ -722,6 +724,10 @@ class PeerResolutionAndOrchestrationTests(unittest.TestCase):
                             "turbo",
                             "--frame-gen",
                             fg_mode,
+                            "--predictive-scroll",
+                            "off",
+                            "--predictive-switch",
+                            "auto",
                         ]
                     )
                     self.assertEqual(rc_fg, 0)
@@ -739,6 +745,10 @@ class PeerResolutionAndOrchestrationTests(unittest.TestCase):
                             "turbo",
                             "--frame-gen",
                             fg_mode,
+                            "--predictive-scroll",
+                            "off",
+                            "--predictive-switch",
+                            "auto",
                         ],
                     )
 

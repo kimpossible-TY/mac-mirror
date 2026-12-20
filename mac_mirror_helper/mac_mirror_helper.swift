@@ -7,7 +7,7 @@ import Foundation
 // mac-mirror-helper: Lightweight macOS Accessibility & Input Source side-channel daemon.
 //
 // Exposes ONLY non-sensitive metadata (caret rect, input box rect, editable/secure flags,
-// ax_trusted flag, font name/size, and active input language "ko"/"en") as newline-delimited
+// ax_trusted flag, font name/size, temporary app/window numbers, window bounds and input language) as newline-delimited
 // JSON over TCP (default port 5901) so mac-mirror-viewer.exe can align its Magic Text Overlay
 // with pixel accuracy and automatically suppress local echo in password fields.
 //
@@ -32,6 +32,14 @@ struct DisplayPayload: Equatable {
 }
 
 struct TextContextSnapshot: Equatable {
+#if MIRROR_LEARNING
+    // Used only to compute a keyed local token, never serialized.
+    var localBundle: String?
+    var learned = LearnedHints()
+#endif
+    var scrollContext: Int = 0
+    var windowContext: Int = 0
+    var windowRect = RectPayload()
     var axTrusted: Bool = false
     var editable: Bool = false
     var secure: Bool = false
@@ -92,8 +100,19 @@ struct TextContextSnapshot: Equatable {
         }
         displaysJson += "]"
 
+        let window = secure || !axTrusted || !windowRect.valid ? RectPayload() : windowRect
+        var hints = ""
+#if MIRROR_LEARNING
+        if !secure && axTrusted { hints = learned.json }
+#endif
+        let windowJson = "\"switch_window\":\(window.valid ? windowContext : 0),"
+            + "\"switch_x\":\(fmt(window.x)),\"switch_y\":\(fmt(window.y)),"
+            + "\"switch_w\":\(fmt(window.w)),\"switch_h\":\(fmt(window.h)),"
         return "{"
             + "\"v\":1,"
+            + hints
+            + windowJson
+            + "\"scroll_context\":\(secure ? 0 : scrollContext),"
             + "\"ax_trusted\":\(axTrusted ? "true" : "false"),"
             + "\"editable\":\(editable ? "true" : "false"),"
             + "\"secure\":\(secure ? "true" : "false"),"
@@ -119,7 +138,81 @@ struct TextContextSnapshot: Equatable {
 
 final class AccessibilityInspector {
     private let systemWide = AXUIElementCreateSystemWide()
-    private var enabledManualAxPids: Set<pid_t> = []
+    // The viewer can distinguish two similar editors without receiving a PID,
+    // bundle identifier, window title or document name. Never saved to disk.
+    private var scrollContexts: [pid_t: Int] = [:]
+    // Only the most recently focused window per app is eligible for reuse.
+    // A new AX window gets a new token even if its size and position match.
+    private var recentWindows: [pid_t: (element: AXUIElement, token: Int)] = [:]
+    private var nextWindow = 1
+
+#if MIRROR_LEARNING
+    // This only certifies a rectangle already visible on the mirrored desktop.
+    // Never request a screenshot, a hidden window or a new Screen Recording grant.
+    private var mirrored: [Int: (window: Int, number: UInt32, rect: CGRect)] = [:]
+    private var checkedAt: TimeInterval = 0
+    private var checkedApp = 0, checkedTarget = 0, visibleTarget = 0
+
+    func visiblePrior(_ s: TextContextSnapshot, active: Bool) -> Int {
+        guard active, !s.secure, s.axTrusted, s.windowRect.valid, s.windowContext > 0 else {
+            mirrored.removeAll()
+            checkedApp = 0
+            visibleTarget = 0
+            return 0
+        }
+        let target = s.learned.target
+        let now = ProcessInfo.processInfo.systemUptime
+        if checkedApp == s.windowContext && checkedTarget == target && now - checkedAt < 0.5 {
+            return visibleTarget
+        }
+        checkedAt = now
+        checkedApp = s.windowContext
+        checkedTarget = target
+        visibleTarget = 0
+        guard let pid = scrollContexts.first(where: { $0.value == s.scrollContext })?.key,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                    kCGNullWindowID) as? [[String: Any]] else { return 0 }
+        let focused = CGRect(x: s.windowRect.x, y: s.windowRect.y, width: s.windowRect.w, height: s.windowRect.h)
+        let old = mirrored[target]
+        var covered = false
+        for item in list {
+            guard let bounds = item[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  let owner = item[kCGWindowOwnerPID as String] as? pid_t,
+                  let id = item[kCGWindowNumber as String] as? UInt32 else { return 0 }
+            let normal = item[kCGWindowLayer as String] as? Int == 0
+            if normal && owner == pid && rect == focused {
+                if mirrored.count >= 32 { mirrored.removeAll() }
+                mirrored[s.scrollContext] = (s.windowContext, id, rect)
+            }
+            if let old, !covered {
+                if normal && id == old.number && rect == old.rect && scrollContexts[owner] == target &&
+                    recentWindows[owner]?.token == old.window && !rect.intersects(focused) {
+                    visibleTarget = old.window
+                }
+                if rect.intersects(old.rect) { covered = true }
+            }
+        }
+        return visibleTarget
+    }
+#endif
+
+    private func describeWindow(_ app: AXUIElement, pid: pid_t, snapshot: inout TextContextSnapshot) {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &ref) == .success,
+              let raw = ref, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return }
+        let window = raw as! AXUIElement
+        guard let origin = copyPointAttr(window, kAXPositionAttribute),
+              let size = copySizeAttr(window, kAXSizeAttribute),
+              size.width > 0, size.height > 0 else { return }
+        if recentWindows[pid].map({ CFEqual($0.element, window) }) != true {
+            if recentWindows.count >= 32 { recentWindows.removeAll() }
+            recentWindows[pid] = (window, nextWindow)
+            nextWindow += 1
+        }
+        snapshot.windowContext = recentWindows[pid]?.token ?? 0
+        snapshot.windowRect = RectPayload(x: origin.x, y: origin.y, w: size.width, h: size.height, valid: true)
+    }
     private var lastKoreanSourceID: String? = nil
     private var lastAsciiSourceID: String? = nil
     private let editableRoles: Set<String> = [
@@ -241,11 +334,16 @@ final class AccessibilityInspector {
 
         if let pid = frontApp?.processIdentifier, pid > 0 {
             let appEl = AXUIElementCreateApplication(pid)
-            if !enabledManualAxPids.contains(pid) {
-                enabledManualAxPids.insert(pid)
+            if scrollContexts[pid] == nil {
+                scrollContexts[pid] = scrollContexts.count + 1
                 _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
                 _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
             }
+            snap.scrollContext = scrollContexts[pid] ?? 0
+#if MIRROR_LEARNING
+            snap.localBundle = frontApp?.bundleIdentifier
+#endif
+            describeWindow(appEl, pid: pid, snapshot: &snap)
             var appFocusedRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &appFocusedRef) == .success,
                let raw = appFocusedRef {
@@ -656,7 +754,33 @@ func createListeningSocket(bindAddr: String, port: UInt16) -> Int32 {
     return fd
 }
 
+#if MIRROR_FOCUS_PROBE
+// Test-only stdin probe. Require a foreground fixture PID, then export just
+// opaque identities in the Reader's synthetic framebuffer coordinate space.
+let probe = AccessibilityInspector()
+while let line = readLine() {
+    CFRunLoopRunInMode(.defaultMode, 0.01, false)
+    guard let pid = Int32(line), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { exit(3) }
+    let s = probe.captureSnapshot()
+    guard !s.secure, s.axTrusted, s.scrollContext > 0, s.windowContext > 0,
+          NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { exit(4) }
+    var view = TextContextSnapshot()
+    view.axTrusted = true
+    view.scrollContext = s.scrollContext
+    view.windowContext = s.windowContext
+    view.windowRect = RectPayload(x: 0, y: 0, w: 640, h: 376, valid: true)
+    view.desktopW = 640
+    view.desktopH = 400
+    FileHandle.standardOutput.write(Data(view.toJsonLine().utf8))
+}
+#else
 // Parse CLI arguments
+#if MIRROR_LEARNING
+umask(0o077)
+runLearningCommands()
+let learner = LearningRuntime()
+var viewerLeases: [Int32: TimeInterval] = [:]
+#endif
 var port: UInt16 = 5901
 var bindHost: String = "0.0.0.0"
 var allowAny: Bool = false
@@ -890,8 +1014,28 @@ func injectPixelScroll(dy: Int, dx: Int) {
 }
 
 func handleClientCommandLine(_ line: String,
+                             socket: Int32,
                              inspector: AccessibilityInspector,
                              clipboard: ClipboardBridge) -> Bool {
+#if MIRROR_LEARNING
+    if line == "{\"cmd\":\"learn_open\"}" {
+        if learner.enabled { viewerLeases[socket] = ProcessInfo.processInfo.systemUptime + 6 }
+        return false
+    }
+    if line == "{\"cmd\":\"learn_close\"}" {
+        viewerLeases.removeValue(forKey: socket)
+        return false
+    }
+    if line.contains("\"learn_wheel\"") {
+        if line.utf8.count <= 256, let expiry = viewerLeases[socket], expiry > ProcessInfo.processInfo.systemUptime {
+            let s = inspector.captureSnapshot()
+            if !s.secure && s.axTrusted && s.windowRect.valid {
+                learner.feedback(line, context: s.scrollContext, bundle: s.localBundle)
+            }
+        }
+        return false
+    }
+#endif
     if line.contains("\"toggle_lang\"") {
         _ = inspector.toggleInputLanguage()
         return true
@@ -912,6 +1056,12 @@ func handleClientCommandLine(_ line: String,
 }
 
 while true {
+#if MIRROR_LEARNING
+    let uptime = ProcessInfo.processInfo.systemUptime
+    viewerLeases = viewerLeases.filter { clients.contains($0.key) && $0.value > uptime }
+    if viewerLeases.isEmpty { learner.disconnect() }
+    learner.tick(trusted: AXIsProcessTrusted())
+#endif
     let hadClientsBeforeAccept = !clients.isEmpty
     while true {
         var clientAddr = sockaddr_in()
@@ -977,7 +1127,7 @@ while true {
                     if let rawLine = String(data: lineData, encoding: .utf8) {
                         let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !line.isEmpty && handleClientCommandLine(
-                            line, inspector: inspector, clipboard: clipboardBridge) {
+                            line, socket: cfd, inspector: inspector, clipboard: clipboardBridge) {
                             commandTriggered = true
                         }
                     }
@@ -1016,7 +1166,13 @@ while true {
         continue
     }
 
-    let snap = inspector.captureSnapshot()
+    var snap = inspector.captureSnapshot()
+#if MIRROR_LEARNING
+    snap.learned = learner.focus(bundle: snap.localBundle, context: snap.scrollContext,
+                                 allowed: !viewerLeases.isEmpty && snap.axTrusted && !snap.secure &&
+                                    snap.windowRect.valid && snap.windowContext > 0)
+    snap.learned.visibleWindow = inspector.visiblePrior(snap, active: learner.enabled && !viewerLeases.isEmpty)
+#endif
     let now = Date()
     let changed = commandTriggered || (lastSnap != snap)
     let heartbeatDue = now.timeIntervalSince(lastHeartbeat) >= 1.0
@@ -1067,3 +1223,4 @@ while true {
     }
     _ = Darwin.poll(&pfds, nfds_t(pfds.count), 30)
 }
+#endif
