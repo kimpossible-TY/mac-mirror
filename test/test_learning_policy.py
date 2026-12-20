@@ -86,8 +86,8 @@ class LearningPolicyTests(unittest.TestCase):
 
     def test_notebook_has_no_outputs_and_matches_trainer(self):
         path = ROOT / "tools/learning"
-        doc = json.loads((path / "mac-mirror-Colab.ipynb").read_text())
-        source = (path / "train.py").read_text().split('\nif __name__ == "__main__":')[0]
+        doc = json.loads((path / "mac-mirror-Colab.ipynb").read_text(encoding="utf-8"))
+        source = (path / "train.py").read_text(encoding="utf-8").split('\nif __name__ == "__main__":')[0]
         cells = [c for c in doc["cells"] if c["cell_type"] == "code"]
         self.assertIn(source, ["".join(c["source"]) for c in cells])
         for cell in cells:
