@@ -141,6 +141,10 @@ final class AccessibilityInspector {
     // The viewer can distinguish two similar editors without receiving a PID,
     // bundle identifier, window title or document name. Never saved to disk.
     private var scrollContexts: [pid_t: Int] = [:]
+    // Host-local only: maps app bundle IDs to anonymous scroll_context ints for PluginBroker.
+    // Never serialized into TextContextSnapshot or sent to the Windows viewer.
+    private(set) var bundleToScrollContexts: [String: Set<Int>] = [:]
+    private(set) var currentFrontBundle: String? = nil
     // Only the most recently focused window per app is eligible for reuse.
     // A new AX window gets a new token even if its size and position match.
     private var recentWindows: [pid_t: (element: AXUIElement, token: Int)] = [:]
@@ -316,6 +320,7 @@ final class AccessibilityInspector {
 
         // macOS global Secure Event Input catches sudo, Keychain, and browser password fields
         if IsSecureEventInputEnabled() {
+            currentFrontBundle = nil
             snap.secure = true
             snap.editable = false
             snap.role = "SecureEventInput"
@@ -325,12 +330,14 @@ final class AccessibilityInspector {
         let trusted = AXIsProcessTrusted()
         snap.axTrusted = trusted
         guard trusted else {
+            currentFrontBundle = nil
             return snap
         }
 
         // Enable Chromium/Electron accessibility tree lazily for the frontmost app
         let frontApp = NSWorkspace.shared.frontmostApplication
         var el: AXUIElement? = nil
+        currentFrontBundle = frontApp?.bundleIdentifier
 
         if let pid = frontApp?.processIdentifier, pid > 0 {
             let appEl = AXUIElementCreateApplication(pid)
@@ -339,7 +346,11 @@ final class AccessibilityInspector {
                 _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
                 _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
             }
-            snap.scrollContext = scrollContexts[pid] ?? 0
+            let ctxId = scrollContexts[pid] ?? 0
+            snap.scrollContext = ctxId
+            if let bid = frontApp?.bundleIdentifier, !bid.isEmpty, ctxId > 0 {
+                bundleToScrollContexts[bid, default: []].insert(ctxId)
+            }
 #if MIRROR_LEARNING
             snap.localBundle = frontApp?.bundleIdentifier
 #endif
@@ -368,6 +379,7 @@ final class AccessibilityInspector {
         snap.role = role
 
         if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
+            currentFrontBundle = nil
             snap.secure = true
             snap.editable = false
             return snap
@@ -791,6 +803,9 @@ var allowAny: Bool = false
 var checkPermsOnly: Bool = false
 var promptPerms: Bool = false
 var onceMode: Bool = false
+var pluginsListOnly: Bool = false
+var pluginEnableId: String? = nil
+var pluginDisableId: String? = nil
 
 var idx = 1
 let args = CommandLine.arguments
@@ -827,6 +842,18 @@ while idx < args.count {
         promptPerms = true
     case "--once":
         onceMode = true
+    case "--plugins-list":
+        pluginsListOnly = true
+    case "--plugin-enable":
+        if idx + 1 < args.count {
+            pluginEnableId = args[idx + 1]
+            idx += 1
+        }
+    case "--plugin-disable":
+        if idx + 1 < args.count {
+            pluginDisableId = args[idx + 1]
+            idx += 1
+        }
     case "-h", "--help":
         print("""
         mac-mirror-helper - macOS Accessibility, Input Source & Audio side-channel for mac-mirror
@@ -840,6 +867,9 @@ while idx < args.count {
           --prompt-permission      Prompt macOS Accessibility permission dialog if not trusted
           --check-permissions      Print Accessibility trust & audio driver status and exit
           --self-test-audio        Run built-in ADPCM audio codec self-test and exit
+          --plugins-list           List discovered mac-mirror plugins and enabled state as JSON
+          --plugin-enable <id>     Enable a plugin by id in plugins-config.json
+          --plugin-disable <id>    Disable a plugin by id in plugins-config.json
           --once                   Print one JSON snapshot to stdout and exit
         """)
         exit(0)
@@ -855,6 +885,50 @@ if selfTestAudio {
     let ok = AudioBridgeServer.runSelfTest()
     print(ok ? "AudioSelfTest: PASSED" : "AudioSelfTest: FAILED")
     exit(ok ? 0 : 1)
+}
+
+if let pid = pluginEnableId {
+    do {
+        try PluginStore.setEnabled(pid, enabled: true)
+        print("Enabled plugin: \(pid)")
+        exit(0)
+    } catch {
+        fputs("mac-mirror-helper: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+}
+
+if let pid = pluginDisableId {
+    do {
+        try PluginStore.setEnabled(pid, enabled: false)
+        print("Disabled plugin: \(pid)")
+        exit(0)
+    } catch {
+        fputs("mac-mirror-helper: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+}
+
+if pluginsListOnly {
+    let cfg = PluginStore.loadConfig()
+    let status = PluginStore.loadStatus()
+    let list: [[String: Any]] = PluginStore.discoverPlugins().map { m in
+        let st = status?.plugins.first(where: { $0.id == m.id })
+        return [
+            "id": m.id,
+            "name": m.name,
+            "version": m.version,
+            "scope": m.scope,
+            "enabled": cfg.isEnabled(m.id),
+            "state": st?.state ?? (cfg.isEnabled(m.id) ? "idle" : "disabled"),
+            "capabilities": m.capabilities,
+            "declarative_only": m.isDeclarativeOnly,
+        ]
+    }
+    if let data = try? JSONSerialization.data(withJSONObject: ["plugins": list], options: [.sortedKeys]) {
+        print(String(decoding: data, as: UTF8.self))
+    }
+    exit(0)
 }
 
 if promptPerms {
@@ -892,7 +966,11 @@ if !AXIsProcessTrusted() {
 fputs("mac-mirror-helper listening on \(bindHost):\(port) (Tailscale/LAN/localhost)\n", stderr)
 
 var audioBridge: AudioBridgeServer? = nil
+let pluginBroker = PluginBroker()
+_ = pluginBroker.start()
 var signalSources: [DispatchSourceSignal] = []
+signal(SIGTERM, SIG_IGN)
+signal(SIGINT, SIG_IGN)
 if audioEnabled && audioPort != port {
     let bridge = AudioBridgeServer(
         bindHost: bindHost,
@@ -902,18 +980,17 @@ if audioEnabled && audioPort != port {
     )
     if bridge.start() {
         audioBridge = bridge
-        signal(SIGTERM, SIG_IGN)
-        signal(SIGINT, SIG_IGN)
-        for sig in [SIGTERM, SIGINT] {
-            let src = DispatchSource.makeSignalSource(signal: sig, queue: DispatchQueue.global(qos: .userInteractive))
-            src.setEventHandler {
-                audioBridge?.shutdown()
-                Darwin.exit(0)
-            }
-            src.resume()
-            signalSources.append(src)
-        }
     }
+}
+for sig in [SIGTERM, SIGINT] {
+    let src = DispatchSource.makeSignalSource(signal: sig, queue: DispatchQueue.global(qos: .userInteractive))
+    src.setEventHandler {
+        pluginBroker.shutdown()
+        audioBridge?.shutdown()
+        Darwin.exit(0)
+    }
+    src.resume()
+    signalSources.append(src)
 }
 
 final class ClipboardBridge {
@@ -984,6 +1061,7 @@ final class ClipboardBridge {
 let clipboardBridge = ClipboardBridge()
 var clients: [Int32] = []
 var clientReadBuffers: [Int32: Data] = [:]
+var pluginSubscribedClients = Set<Int32>()
 var lastSnap: TextContextSnapshot? = nil
 var lastHeartbeat = Date()
 
@@ -1070,6 +1148,22 @@ func handleClientCommandLine(_ line: String,
                              socket: Int32,
                              inspector: AccessibilityInspector,
                              clipboard: ClipboardBridge) -> Bool {
+    if line.contains("\"plugin_hello\"") {
+        pluginSubscribedClients.insert(socket)
+        let replay = pluginBroker.replayMessages(
+            for: socket, bundleToContexts: inspector.bundleToScrollContexts)
+        for msg in replay {
+            _ = sendAllNonBlocking(fd: socket, bytes: msg.payload)
+        }
+        return false
+    }
+    if line.contains("\"plugin_event\"") {
+        if pluginSubscribedClients.contains(socket) {
+            let isSecure = (lastSnap?.secure ?? false) || IsSecureEventInputEnabled()
+            pluginBroker.handleViewerEvent(line, secure: isSecure)
+        }
+        return false
+    }
 #if MIRROR_LEARNING
     if line == "{\"cmd\":\"learn_open\"}" {
         if learner.enabled { viewerLeases[socket] = ProcessInfo.processInfo.systemUptime + 6 }
@@ -1156,8 +1250,15 @@ while true {
     }
 
     if clients.isEmpty {
-        var pfd = pollfd(fd: listenFd, events: Int16(POLLIN), revents: 0)
-        _ = Darwin.poll(&pfd, 1, 250)
+        _ = pluginBroker.step(
+            subscribedViewers: 0,
+            frontBundle: nil,
+            frontContext: 0,
+            secure: false,
+            bundleToContexts: inspector.bundleToScrollContexts)
+        var pfds = [pollfd(fd: listenFd, events: Int16(POLLIN), revents: 0)]
+        pfds.append(contentsOf: pluginBroker.pollFds())
+        _ = Darwin.poll(&pfds, nfds_t(pfds.count), 200)
         continue
     }
 
@@ -1208,6 +1309,7 @@ while true {
         if closed {
             Darwin.close(cfd)
             clientReadBuffers.removeValue(forKey: cfd)
+            pluginSubscribedClients.remove(cfd)
         } else {
             aliveClients.append(cfd)
         }
@@ -1240,7 +1342,14 @@ while true {
         outgoingPayloads.append(Array(clipLine.utf8))
     }
 
-    if !outgoingPayloads.isEmpty {
+    let pluginMsgs = pluginBroker.step(
+        subscribedViewers: pluginSubscribedClients.count,
+        frontBundle: snap.secure ? nil : inspector.currentFrontBundle,
+        frontContext: snap.secure ? 0 : snap.scrollContext,
+        secure: snap.secure,
+        bundleToContexts: inspector.bundleToScrollContexts)
+
+    if !outgoingPayloads.isEmpty || !pluginMsgs.isEmpty {
         var nextAlive: [Int32] = []
         nextAlive.reserveCapacity(clients.count)
         for cfd in clients {
@@ -1251,11 +1360,23 @@ while true {
                     break
                 }
             }
+            if ok && pluginSubscribedClients.contains(cfd) {
+                for pm in pluginMsgs {
+                    if let targets = pm.targetFds, !targets.contains(cfd) {
+                        continue
+                    }
+                    if !sendAllNonBlocking(fd: cfd, bytes: pm.payload) {
+                        ok = false
+                        break
+                    }
+                }
+            }
             if ok {
                 nextAlive.append(cfd)
             } else {
                 Darwin.close(cfd)
                 clientReadBuffers.removeValue(forKey: cfd)
+                pluginSubscribedClients.remove(cfd)
             }
         }
         clients = nextAlive
@@ -1267,13 +1388,14 @@ while true {
     }
 
     // Wait up to 30ms for AX/language polling, but wake up IMMEDIATELY (<0.1ms)
-    // whenever any connected viewer sends a command (e.g. toggle_lang) or a new client connects.
+    // whenever any connected viewer sends a command, a new client connects, or a sidecar writes.
     var pfds: [pollfd] = []
-    pfds.reserveCapacity(1 + clients.count)
+    pfds.reserveCapacity(1 + clients.count + 4)
     pfds.append(pollfd(fd: listenFd, events: Int16(POLLIN), revents: 0))
     for cfd in clients {
         pfds.append(pollfd(fd: cfd, events: Int16(POLLIN), revents: 0))
     }
+    pfds.append(contentsOf: pluginBroker.pollFds())
     _ = Darwin.poll(&pfds, nfds_t(pfds.count), 30)
 }
 #endif

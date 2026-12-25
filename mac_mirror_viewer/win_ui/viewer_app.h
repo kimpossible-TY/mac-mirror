@@ -15,6 +15,10 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "cli_options.h"
 #include "d3d_renderer.h"
@@ -24,6 +28,7 @@
 #include "scroll_smoother.h"
 #include "wasapi_audio.h"
 #include "../core_client/audio_client.h"
+#include "../core_client/plugin_protocol.h"
 #include "../core_client/text_helper_client.h"
 
 namespace mac_mirror {
@@ -43,6 +48,7 @@ private:
     static constexpr UINT kWmAppSyncSession      = WM_APP + 2;
     static constexpr UINT kWmAppAuthPrompt       = WM_APP + 3;
     static constexpr UINT kWmAppServerClipboard  = WM_APP + 4;
+    static constexpr UINT kWmAppPluginMessage    = WM_APP + 5;
 
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
     LRESULT HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam);
@@ -81,6 +87,15 @@ private:
 
     bool MapClientToRemote(float client_x, float client_y, uint16_t* out_x, uint16_t* out_y) const;
     bool IsPointOverHud(float x, float y) const noexcept;
+    bool HitTestPluginUi(float x, float y, PluginHitTarget* out) const;
+    void DrainPluginMessages();
+    void ReleaseAllPluginInputs();
+    void EmitPluginKeysymSequence(uint32_t keysym,
+                                  bool ctrl,
+                                  bool alt,
+                                  bool shift,
+                                  bool super,
+                                  std::vector<uint32_t>* hold_out);
     void HandleRemoteMouseMove(float x, float y);
     void HandleRemoteMouseButton(float x, float y, uint8_t button_bit, bool down);
     void HandleRemoteMouseWheel(float x, float y, int delta, bool horizontal);
@@ -113,6 +128,18 @@ private:
     MagicTextOverlayEngine magic_overlay_;
     bool last_helper_connected_ = false;
     uint64_t last_learning_lease_ = 0;
+
+    // Generic pv:1 plugin UI & 0ms InputProfile state
+    std::mutex plugin_msg_mutex_;
+    std::vector<PluginMessage> pending_plugin_msgs_;
+    PluginStateStore plugin_state_;
+    std::unordered_set<uint16_t> consumed_plugin_scans_;
+    std::unordered_map<uint16_t, std::vector<uint32_t>> active_plugin_remaps_;
+    std::unordered_map<int, std::vector<uint32_t>> held_pointer_keysyms_;
+    int plugin_wheel_accum_v_ = 0;
+    int plugin_wheel_accum_h_ = 0;
+    uint64_t plugin_wheel_last_ms_ = 0;
+    uint64_t last_plugin_anim_tick_ms_ = 0;
 
     // Bidirectional audio client (port 5902) + Windows WASAPI capture/render engine
     AudioClient audio_client_;

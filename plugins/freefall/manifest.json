@@ -1,0 +1,10 @@
+{
+  "id": "freefall",
+  "name": "Freefall Confirmation Bridge",
+  "version": "1.0.0",
+  "description": "Freefall의 kCGWindowSharingNone 확인 팝업(ConfirmPill)을 Accessibility로 감지해 미러링 뷰어에 승인/취소 카드와 상태 배지를 표시합니다.",
+  "scope": "global",
+  "match_bundles": ["*"],
+  "exec": ["./freefall-plugin"],
+  "capabilities": ["ui.overlay", "ax.external"]
+}

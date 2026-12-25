@@ -7,6 +7,7 @@
 #include "../../mac_mirror_viewer/core_client/rfb_key_queue.h"
 #include "../../mac_mirror_viewer/core_client/rfb_transport.h"
 #include "../../mac_mirror_viewer/core_client/text_helper_client.h"
+#include "../../mac_mirror_viewer/core_client/plugin_protocol.h"
 #include "../../mac_mirror_viewer/core_client/audio_protocol.h"
 #include "../../mac_mirror_viewer/core_client/audio_client.h"
 #include "../../mac_mirror_viewer/win_ui/cli_options.h"
@@ -16,6 +17,9 @@
 #include "../../mac_mirror_viewer/win_ui/magic_text_overlay.h"
 #include "../../mac_mirror_viewer/win_ui/predictive_scroll.h"
 #include "../../mac_mirror_viewer/win_ui/app_switch.h"
+#ifdef _WIN32
+#include "../../mac_mirror_viewer/win_ui/plugin_overlay_renderer.h"
+#endif
 
 #if __has_include("../../mac_mirror_viewer/win_ui/d3d_frame_interpolator.h")
 #include "../../mac_mirror_viewer/win_ui/d3d_frame_interpolator.h"
@@ -3520,6 +3524,194 @@ void TestWarpScrollEdges(ID3D11Device* device, ID3D11DeviceContext* context) {
     }
 }
 
+void TestWarpPluginOverlays(ID3D11Device* device, ID3D11DeviceContext* context) {
+    using namespace mac_mirror;
+    using Microsoft::WRL::ComPtr;
+    std::cout << "[test_rfb_core] Checking generic D2D plugin overlays (card/badge/toast/action_bar) on WARP...\n";
+
+    constexpr uint32_t w = 800, h = 600;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = w;
+    td.Height = h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+    ComPtr<ID3D11Texture2D> output, readback;
+    CHECK_TRUE(SUCCEEDED(device->CreateTexture2D(&td, nullptr, &output)));
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    CHECK_TRUE(SUCCEEDED(device->CreateTexture2D(&td, nullptr, &readback)));
+
+    ComPtr<IDXGISurface> surface;
+    CHECK_TRUE(SUCCEEDED(output.As(&surface)));
+    ComPtr<ID2D1Factory> factory;
+    CHECK_TRUE(SUCCEEDED(D2D1CreateFactory(
+        D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr,
+        reinterpret_cast<void**>(factory.GetAddressOf()))));
+    ComPtr<ID2D1RenderTarget> rt;
+    const auto props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    CHECK_TRUE(SUCCEEDED(factory->CreateDxgiSurfaceRenderTarget(surface.Get(), &props, &rt)));
+    ComPtr<ID2D1SolidColorBrush> brush;
+    CHECK_TRUE(SUCCEEDED(rt->CreateSolidColorBrush(D2D1::ColorF(0xFFFFFFu), &brush)));
+    ComPtr<ID2D1StrokeStyle> round_stroke;
+    D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+    CHECK_TRUE(SUCCEEDED(factory->CreateStrokeStyle(sp, nullptr, 0, &round_stroke)));
+
+    ComPtr<IDWriteFactory> dwrite;
+    CHECK_TRUE(SUCCEEDED(DWriteCreateFactory(
+        DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+        reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()))));
+    ComPtr<IDWriteTextFormat> fmt_hud, fmt_bold, fmt_small;
+    CHECK_TRUE(SUCCEEDED(dwrite->CreateTextFormat(
+        L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 13.0f, L"ko-KR", &fmt_hud)));
+    CHECK_TRUE(SUCCEEDED(dwrite->CreateTextFormat(
+        L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 13.0f, L"ko-KR", &fmt_bold)));
+    CHECK_TRUE(SUCCEEDED(dwrite->CreateTextFormat(
+        L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 11.5f, L"ko-KR", &fmt_small)));
+
+    PluginStateStore store;
+    PluginMessage m_card{}, m_badge{}, m_toast{}, m_bar{};
+    CHECK_TRUE(ParsePluginMessageJson(
+        "{\"pv\":1,\"type\":\"plugin.ui.upsert\",\"plugin\":\"freefall\",\"id\":\"c1\","
+        "\"surface\":\"card\",\"anchor\":\"top_center\",\"severity\":\"warn\","
+        "\"title\":\"Freefall 확인 필요\",\"body\":\"press cmd+q (close app)\","
+        "\"remaining_ms\":50000,\"total_ms\":60000,"
+        "\"actions\":[{\"id\":\"approve\",\"label\":\"Do it now\",\"shortcut\":\"Enter\",\"style\":\"primary\"},"
+        "{\"id\":\"cancel\",\"label\":\"Cancel\",\"shortcut\":\"Esc\",\"style\":\"danger\"}]}",
+        1000u, &m_card));
+    CHECK_TRUE(ParsePluginMessageJson(
+        "{\"pv\":1,\"type\":\"plugin.ui.upsert\",\"plugin\":\"freefall\",\"id\":\"b1\","
+        "\"surface\":\"badge\",\"anchor\":\"top_right\",\"title\":\"Freefall · Waiting for you\",\"dot_color\":\"#F59E0B\"}",
+        1000u, &m_badge));
+    CHECK_TRUE(ParsePluginMessageJson(
+        "{\"pv\":1,\"type\":\"plugin.ui.upsert\",\"plugin\":\"freefall\",\"id\":\"t1\","
+        "\"surface\":\"toast\",\"title\":\"Toast notice\",\"ttl_ms\":4000}",
+        1000u, &m_toast));
+    CHECK_TRUE(ParsePluginMessageJson(
+        "{\"pv\":1,\"type\":\"plugin.ui.upsert\",\"plugin\":\"pocket\",\"id\":\"bar1\","
+        "\"surface\":\"action_bar\",\"actions\":[{\"id\":\"z1\",\"label\":\"Zoom In\",\"shortcut\":\"1\",\"style\":\"primary\"},"
+        "{\"id\":\"z2\",\"label\":\"Reset\",\"shortcut\":\"2\"}]}",
+        1000u, &m_bar));
+    CHECK_TRUE(store.ApplyMessage(m_card));
+    CHECK_TRUE(store.ApplyMessage(m_badge));
+    CHECK_TRUE(store.ApplyMessage(m_toast));
+    CHECK_TRUE(store.ApplyMessage(m_bar));
+    const auto surfaces = store.SnapshotSurfaces();
+
+    auto render_and_read = [&](uint64_t now_ms, bool secure_suppressed,
+                               std::vector<PluginHitTarget>* hits,
+                               std::vector<uint32_t>* out_pixels) {
+        hits->clear();
+        PluginOverlayDrawInput in{};
+        in.width = w;
+        in.height = h;
+        in.dpi_scale = 1.0f;
+        in.now_ms = now_ms;
+        in.secure_suppressed = secure_suppressed;
+        in.remote_viewport = PluginRectF{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
+        in.crop_w = static_cast<float>(w);
+        in.crop_h = static_cast<float>(h);
+        in.surfaces = &surfaces;
+
+        rt->BeginDraw();
+        rt->Clear(D2D1::ColorF(0x0B0D12u));
+        DrawPluginOverlaysD2D(factory.Get(), rt.Get(), brush.Get(), round_stroke.Get(),
+                              dwrite.Get(), fmt_hud.Get(), fmt_bold.Get(), fmt_small.Get(),
+                              in, hits);
+        CHECK_TRUE(SUCCEEDED(rt->EndDraw()));
+
+        context->CopyResource(readback.Get(), output.Get());
+        D3D11_MAPPED_SUBRESOURCE map{};
+        CHECK_TRUE(SUCCEEDED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &map)));
+        out_pixels->resize(static_cast<size_t>(w) * h);
+        for (uint32_t y = 0; y < h; ++y) {
+            const auto* row = reinterpret_cast<const uint32_t*>(
+                static_cast<const uint8_t*>(map.pData) + y * map.RowPitch);
+            for (uint32_t x = 0; x < w; ++x) {
+                (*out_pixels)[static_cast<size_t>(y) * w + x] = row[x] & 0x00FFFFFFu;
+            }
+        }
+        context->Unmap(readback.Get(), 0);
+    };
+
+    std::vector<PluginHitTarget> hits_t1, hits_t2, hits_sec;
+    std::vector<uint32_t> px_t1, px_t2, px_sec;
+
+    // 1. Render all 4 primitives at t=2000ms
+    render_and_read(2000u, false, &hits_t1, &px_t1);
+    // Expect card body + 2 card buttons + action_bar body + 2 bar buttons = 6 hit targets (passive badge = 0)
+    CHECK_EQ(hits_t1.size(), static_cast<size_t>(6));
+    bool found_approve = false, found_cancel = false, found_z1 = false;
+    PluginRectF card_rect{};
+    bool found_card_body = false;
+    for (const auto& hit : hits_t1) {
+        CHECK_TRUE(!hit.rect.empty());
+        if (hit.plugin_id == "freefall" && hit.is_surface_body && hit.surface_id == "c1") {
+            card_rect = hit.rect;
+            found_card_body = true;
+        }
+        if (hit.plugin_id == "freefall" && hit.action_id == "approve") found_approve = true;
+        if (hit.plugin_id == "freefall" && hit.action_id == "cancel") found_cancel = true;
+        if (hit.plugin_id == "pocket" && hit.action_id == "z1") found_z1 = true;
+        uint32_t drawn = 0;
+        const uint32_t x0 = static_cast<uint32_t>(std::clamp(hit.rect.left, 0.0f, static_cast<float>(w - 1)));
+        const uint32_t y0 = static_cast<uint32_t>(std::clamp(hit.rect.top, 0.0f, static_cast<float>(h - 1)));
+        const uint32_t x1 = static_cast<uint32_t>(std::clamp(hit.rect.right, 0.0f, static_cast<float>(w)));
+        const uint32_t y1 = static_cast<uint32_t>(std::clamp(hit.rect.bottom, 0.0f, static_cast<float>(h)));
+        for (uint32_t y = y0; y < y1; ++y) {
+            for (uint32_t x = x0; x < x1; ++x) {
+                if (px_t1[static_cast<size_t>(y) * w + x] != 0x0B0D12u) ++drawn;
+            }
+        }
+        CHECK_TRUE(drawn > 100u);
+    }
+    CHECK_TRUE(found_card_body && found_approve && found_cancel && found_z1);
+
+    // Verify top-right badge rendered pixels too (x > 580, y < 55)
+    uint32_t badge_drawn = 0;
+    for (uint32_t y = 10; y < 55; ++y) {
+        for (uint32_t x = 580; x < w - 10; ++x) {
+            if (px_t1[static_cast<size_t>(y) * w + x] != 0x0B0D12u) ++badge_drawn;
+        }
+    }
+    CHECK_TRUE(badge_drawn > 100u);
+
+    // 2. Advance time by 20s -> countdown ring & seconds label strictly inside card_rect must visibly update!
+    render_and_read(22000u, false, &hits_t2, &px_t2);
+    uint32_t card_diff_px = 0;
+    const uint32_t cx0 = static_cast<uint32_t>(std::clamp(card_rect.left, 0.0f, static_cast<float>(w - 1)));
+    const uint32_t cy0 = static_cast<uint32_t>(std::clamp(card_rect.top, 0.0f, static_cast<float>(h - 1)));
+    const uint32_t cx1 = static_cast<uint32_t>(std::clamp(card_rect.right, 0.0f, static_cast<float>(w)));
+    const uint32_t cy1 = static_cast<uint32_t>(std::clamp(card_rect.bottom, 0.0f, static_cast<float>(h)));
+    for (uint32_t y = cy0; y < cy1; ++y) {
+        for (uint32_t x = cx0; x < cx1; ++x) {
+            const size_t idx = static_cast<size_t>(y) * w + x;
+            if (px_t1[idx] != px_t2[idx]) ++card_diff_px;
+        }
+    }
+    CHECK_TRUE(card_diff_px > 50u);
+
+    // 3. Secure suppression -> zero hit targets and pure #0B0D12 background across entire frame!
+    render_and_read(2000u, true, &hits_sec, &px_sec);
+    CHECK_EQ(hits_sec.size(), static_cast<size_t>(0));
+    uint32_t leaked_px = 0;
+    for (uint32_t c : px_sec) {
+        if (c != 0x0B0D12u) ++leaked_px;
+    }
+    CHECK_EQ(leaked_px, 0u);
+}
+
 void TestWarpPipeline() {
     std::cout << "[test_rfb_core] Initializing D3D11 WARP and FrameGen shaders...\n";
     ID3D11Device* device = nullptr;
@@ -3529,6 +3721,7 @@ void TestWarpPipeline() {
         &device, nullptr, &context);
     CHECK_TRUE(SUCCEEDED(hr));
     TestWarpScrollEdges(device, context);
+    TestWarpPluginOverlays(device, context);
     {
         mac_mirror::D3DFrameInterpolator pipeline;
         const bool ready = pipeline.Initialize(device, context, true);
@@ -3818,6 +4011,220 @@ void TestAudioClientLoopback() {
 }
 #endif
 
+// ============================================================================
+// 11. Generic pv:1 Plugin Protocol, State Store & TextHelperClient Loopback
+// ============================================================================
+void TestPluginProtocolAndStateStore() {
+    using namespace mac_mirror;
+
+    // 1. Strict JSON parser & escaping (incl. UTF-8 surrogate pair)
+    JsonValue jv;
+    CHECK_TRUE(ParseJsonStrict("{\"pv\":1,\"text\":\"a\\nb\\uD83D\\uDE00\"}", &jv));
+    CHECK_EQ(jv.GetInt("pv"), static_cast<int64_t>(1));
+    CHECK_TRUE(jv.GetString("text").find('\n') != std::string::npos);
+    CHECK_TRUE(!ParseJsonStrict("{\"a\":1", &jv));
+    CHECK_TRUE(!ParseJsonStrict("{\"a\":[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]}", &jv, 4096, 8));
+    CHECK_EQ(JsonEscape("a\"b\\c\n"), std::string("a\\\"b\\\\c\\n"));
+
+    // 2. Shortcut parsing & permanent Ctrl+Alt+* reservation
+    PluginShortcut sc{};
+    CHECK_TRUE(ParsePluginShortcut("Enter", &sc));
+    CHECK_TRUE(sc.Matches(0x0D, false, false, false, false));
+    CHECK_TRUE(ParsePluginShortcut("Ctrl+Shift+K", &sc));
+    CHECK_TRUE(sc.Matches('K', true, false, true, false));
+    CHECK_TRUE(!ParsePluginShortcut("Ctrl+Alt+G", &sc));
+    CHECK_TRUE(!ParsePluginShortcut("Ctrl+Alt+Space", &sc));
+    CHECK_TRUE(!ParsePluginShortcut("Ctrl+", &sc));
+
+    // 3. pv:1 vs v:1 strict namespace isolation
+    PluginMessage msg{};
+    RemoteTextContext legacy_ctx{};
+    const std::string card_line =
+        "{\"pv\":1,\"type\":\"plugin.ui.upsert\",\"plugin\":\"freefall\",\"id\":\"c1\","
+        "\"surface\":\"card\",\"anchor\":\"top_center\",\"severity\":\"warn\","
+        "\"title\":\"Confirm\",\"body\":\"press cmd+q\","
+        "\"remaining_ms\":10000,\"total_ms\":60000,"
+        "\"actions\":[{\"id\":\"approve\",\"label\":\"Do it now\",\"shortcut\":\"Enter\",\"style\":\"primary\"},"
+        "{\"id\":\"cancel\",\"label\":\"Cancel\",\"shortcut\":\"Esc\",\"style\":\"danger\"}]}";
+    CHECK_TRUE(ParsePluginMessageJson(card_line, 1000u, &msg));
+    CHECK_TRUE(!ParseRemoteTextContextJson(card_line, &legacy_ctx));
+    // Reject mixed line containing both "v" and "pv"
+    const std::string mixed_line = "{\"v\":1,\"pv\":1,\"type\":\"plugin.ui.clear\",\"plugin\":\"freefall\"}";
+    CHECK_TRUE(!ParsePluginMessageJson(mixed_line, 1000u, &msg));
+
+    // 4. PluginStateStore lifecycle, countdown, shortcuts & secure suppression
+    PluginStateStore store;
+    CHECK_TRUE(store.ApplyMessage(msg));
+    CHECK_EQ(store.surface_count(), static_cast<size_t>(1));
+    auto snaps = store.SnapshotSurfaces();
+    CHECK_EQ(PluginStateStore::ComputeRemainingMs(snaps[0], 3500u), 7500u);
+    CHECK_TRUE(store.HasActiveAnimations(3500u));
+
+    PluginStateStore::ShortcutMatch sm{};
+    CHECK_TRUE(store.MatchSurfaceShortcut(0x0D, false, false, false, false, false, &sm));
+    CHECK_EQ(sm.plugin_id, std::string("freefall"));
+    CHECK_EQ(sm.action_id, std::string("approve"));
+    // Secure input suppresses shortcut matching
+    CHECK_TRUE(!store.MatchSurfaceShortcut(0x0D, false, false, false, false, true, &sm));
+    // Reserved Ctrl+Alt+Enter never matches
+    CHECK_TRUE(!store.MatchSurfaceShortcut(0x0D, true, true, false, false, false, &sm));
+
+    // Toast expiry
+    PluginMessage toast_msg{};
+    CHECK_TRUE(ParsePluginMessageJson(
+        "{\"pv\":1,\"type\":\"plugin.ui.upsert\",\"plugin\":\"freefall\",\"id\":\"t1\","
+        "\"surface\":\"toast\",\"title\":\"Hi\",\"ttl_ms\":2000}",
+        1000u, &toast_msg));
+    CHECK_TRUE(store.ApplyMessage(toast_msg));
+    CHECK_TRUE(!store.Tick(2500u));
+    CHECK_TRUE(store.Tick(3100u));
+    // Card expires after remaining_ms (10000) + 3000 grace
+    CHECK_TRUE(store.Tick(15000u));
+    CHECK_EQ(store.surface_count(), static_cast<size_t>(0));
+
+    // ActionBar Esc dismissal
+    PluginMessage bar_msg{};
+    CHECK_TRUE(ParsePluginMessageJson(
+        "{\"pv\":1,\"type\":\"plugin.ui.upsert\",\"plugin\":\"pocket\",\"id\":\"b1\","
+        "\"surface\":\"action_bar\",\"actions\":[{\"id\":\"a1\",\"label\":\"Zoom\",\"shortcut\":\"1\"}]}",
+        500u, &bar_msg));
+    CHECK_TRUE(store.ApplyMessage(bar_msg));
+    CHECK_TRUE(store.MatchSurfaceShortcut(0x1B, false, false, false, false, false, &sm));
+    CHECK_TRUE(sm.is_dismiss);
+    std::vector<std::pair<std::string, std::string>> dismissed;
+    CHECK_TRUE(store.DismissActionBars(&dismissed));
+    CHECK_EQ(dismissed.size(), static_cast<size_t>(1));
+
+    // 5. Global + foreground InputProfile merging & secure suppression
+    PluginMessage g_prof{};
+    CHECK_TRUE(ParsePluginMessageJson(
+        "{\"pv\":1,\"type\":\"plugin.input.profile\",\"plugin\":\"globalp\",\"profile_id\":\"g\","
+        "\"scope\":\"global\",\"key_rules\":[{\"from\":\"F9\",\"kind\":\"trigger_action\",\"action_id\":\"g_f9\"}]}",
+        500u, &g_prof));
+    PluginMessage f_prof{};
+    CHECK_TRUE(ParsePluginMessageJson(
+        "{\"pv\":1,\"type\":\"plugin.input.profile\",\"plugin\":\"canvas\",\"profile_id\":\"c\","
+        "\"scope\":\"foreground\",\"target_contexts\":[7],"
+        "\"magic_typing\":\"off\",\"predictive_scroll\":\"off\","
+        "\"key_rules\":[{\"from\":\"K\",\"kind\":\"remap_keysym\",\"to_keysym\":\"space\"}],"
+        "\"pointer_rules\":[{\"button\":\"x1\",\"kind\":\"remote_keysym_hold\",\"keysym\":\"space\"}],"
+        "\"scroll_rule\":{\"scale_v\":2.0,\"swap_axes\":true,\"mode\":\"wheel_to_keysym\",\"keysym_up\":\"plus\",\"keysym_down\":\"minus\"}}",
+        500u, &f_prof));
+    CHECK_TRUE(store.ApplyMessage(g_prof));
+    CHECK_TRUE(store.ApplyMessage(f_prof));
+
+    auto eff_other = store.ResolveInputProfile(3u, false);
+    CHECK_TRUE(eff_other.active);
+    CHECK_TRUE(!eff_other.ShouldSuppressMagicTyping());
+    CHECK_TRUE(eff_other.MatchKeyRule(0x78, false, false, false, false) != nullptr);  // F9
+    CHECK_TRUE(eff_other.MatchKeyRule('K', false, false, false, false) == nullptr);
+
+    auto eff_canvas = store.ResolveInputProfile(7u, false);
+    CHECK_TRUE(eff_canvas.ShouldSuppressMagicTyping());
+    CHECK_TRUE(eff_canvas.ShouldSuppressPredictiveScroll());
+    const auto* kr = eff_canvas.MatchKeyRule('K', false, false, false, false);
+    CHECK_TRUE(kr != nullptr && kr->kind == PluginKeyRuleKind::RemapKeysym && kr->to_keysym == 0x20u);
+    CHECK_TRUE(eff_canvas.MatchPointerButton(PluginPointerButton::X1, false, false, false) != nullptr);
+    CHECK_TRUE(eff_canvas.has_scroll_rule && eff_canvas.scroll_rule.swap_axes);
+    CHECK_TRUE(eff_canvas.scroll_rule.mode == PluginScrollMode::WheelToKeysym);
+
+    // Secure input disables ALL profiles
+    auto eff_sec = store.ResolveInputProfile(7u, true);
+    CHECK_TRUE(!eff_sec.active);
+    CHECK_TRUE(!eff_sec.ShouldSuppressMagicTyping());
+    CHECK_TRUE(eff_sec.MatchKeyRule(0x78, false, false, false, false) == nullptr);
+
+    // 6. --no-plugins CLI parsing
+    AppOptions opts;
+    CHECK_TRUE(ParseCommandLineArgs({"--no-plugins"}, &opts));
+    CHECK_TRUE(!opts.plugins_enabled);
+}
+
+#ifndef _WIN32
+void TestTextHelperClientPluginLoopback() {
+    using namespace mac_mirror;
+    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK_TRUE(lfd >= 0);
+    int one = 1;
+    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK_EQ(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+    socklen_t alen = sizeof(addr);
+    CHECK_EQ(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen), 0);
+    const uint16_t port = ntohs(addr.sin_port);
+    CHECK_EQ(::listen(lfd, 1), 0);
+
+    std::atomic<bool> got_hello{false};
+    std::atomic<bool> got_event{false};
+    std::thread server([&]() {
+        int cfd = ::accept(lfd, nullptr, nullptr);
+        if (cfd < 0) return;
+        std::string acc;
+        char buf[512];
+        bool sent_burst = false;
+        while (true) {
+            ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            acc.append(buf, static_cast<size_t>(n));
+            if (!sent_burst && acc.find("\"plugin_hello\"") != std::string::npos) {
+                got_hello.store(true);
+                sent_burst = true;
+                // Send fragmented pv:1 badge + legacy v:1 context in one burst to test ReadLine!
+                const std::string burst =
+                    "{\"v\":1,\"ax_trusted\":true,\"secure\":false,\"scroll_context\":5,\"lang\":\"en\"}\n"
+                    "{\"pv\":1,\"type\":\"plugin.ui.upsert\",\"plugin\":\"demo\",\"id\":\"b1\","
+                    "\"surface\":\"badge\",\"title\":\"Ready\"}\n";
+                const size_t half = burst.size() / 2;
+                (void)::send(cfd, burst.data(), half, 0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                (void)::send(cfd, burst.data() + half, burst.size() - half, 0);
+            }
+            if (acc.find("\"plugin_event\"") != std::string::npos &&
+                acc.find("\"approve\"") != std::string::npos) {
+                got_event.store(true);
+                break;
+            }
+        }
+        ::close(cfd);
+    });
+
+    std::atomic<bool> got_badge{false};
+    std::atomic<bool> got_reset{false};
+    TextHelperClient client;
+    client.SetPluginMessageCallback([&](const PluginMessage& m) {
+        if (m.kind == PluginMessage::Kind::UiUpsert && m.plugin_id == "demo" && m.surface_id == "b1") {
+            got_badge.store(true);
+        } else if (m.kind == PluginMessage::Kind::ResetAll) {
+            got_reset.store(true);
+        }
+    });
+    client.Start("127.0.0.1", port, "");
+
+    for (int i = 0; i < 60; ++i) {
+        if (got_hello.load() && got_badge.load()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK_TRUE(got_hello.load());
+    CHECK_TRUE(got_badge.load());
+    CHECK_EQ(client.GetSnapshot().scroll_context, 5u);
+    CHECK_TRUE(client.SendPluginEvent("demo", "action", "b1", "approve"));
+
+    for (int i = 0; i < 60; ++i) {
+        if (got_event.load() && got_reset.load()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK_TRUE(got_event.load());
+    CHECK_TRUE(got_reset.load());
+
+    client.Stop();
+    ::close(lfd);
+    if (server.joinable()) server.join();
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -3862,12 +4269,18 @@ int main() {
     std::cout << "[test_rfb_core] Running Bidirectional Audio protocol, ADPCM, Resampler & CLI tests...\n";
     TestAudioProtocolResamplerAndCli();
 
+    std::cout << "[test_rfb_core] Running pv:1 Plugin Protocol & StateStore tests...\n";
+    TestPluginProtocolAndStateStore();
+
 #ifndef _WIN32
     std::cout << "[test_rfb_core] Running end-to-end RFB 003.889 + SOCKS5 session test...\n";
     TestEndToEndRfbSessionOverSocks5();
 
     std::cout << "[test_rfb_core] Running Bidirectional AudioClient loopback integration test...\n";
     TestAudioClientLoopback();
+
+    std::cout << "[test_rfb_core] Running TextHelperClient pv:1 plugin loopback test...\n";
+    TestTextHelperClientPluginLoopback();
 #endif
 
     if (g_failures > 0) {

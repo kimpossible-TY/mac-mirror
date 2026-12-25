@@ -906,6 +906,116 @@ bool RfbTransport::ReadExact(void* dst, size_t len, std::string* error_out, int 
     return true;
 }
 
+bool RfbTransport::ReadLine(std::string* out_line,
+                            size_t max_bytes,
+                            std::string* error_out,
+                            int idle_timeout_ms) {
+    if (!out_line) return false;
+    out_line->clear();
+    bool oversized = false;
+    auto last_progress = std::chrono::steady_clock::now();
+
+    while (true) {
+        if (aborted_.load(std::memory_order_acquire)) {
+            if (error_out) *error_out = "Connection aborted";
+            return false;
+        }
+
+        if (rx_head_ < rx_tail_) {
+            const uint8_t* base = rx_buf_.data() + rx_head_;
+            const size_t avail = rx_tail_ - rx_head_;
+            const void* nl = std::memchr(base, '\n', avail);
+            if (nl != nullptr) {
+                const size_t chunk = static_cast<const uint8_t*>(nl) - base;
+                if (!oversized) {
+                    if (out_line->size() + chunk <= max_bytes) {
+                        out_line->append(reinterpret_cast<const char*>(base), chunk);
+                        if (!out_line->empty() && out_line->back() == '\r') {
+                            out_line->pop_back();
+                        }
+                    } else {
+                        out_line->clear();
+                    }
+                } else {
+                    out_line->clear();
+                }
+                rx_head_ += chunk + 1u;
+                if (rx_head_ == rx_tail_) {
+                    rx_head_ = 0;
+                    rx_tail_ = 0;
+                }
+                return true;
+            }
+            if (!oversized) {
+                if (out_line->size() + avail <= max_bytes) {
+                    out_line->append(reinterpret_cast<const char*>(base), avail);
+                } else {
+                    out_line->clear();
+                    oversized = true;
+                }
+            }
+            rx_head_ = 0;
+            rx_tail_ = 0;
+            last_progress = std::chrono::steady_clock::now();
+        }
+
+        int wr = WaitReadable(kAbortSliceMs, error_out);
+        if (wr < 0) {
+            return false;
+        }
+        if (wr == 0) {
+            if (idle_timeout_ms > 0) {
+                auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - last_progress)
+                                   .count();
+                if (idle_ms >= idle_timeout_ms) {
+                    if (error_out) *error_out = "Timed out waiting for line";
+                    return false;
+                }
+            }
+            continue;
+        }
+
+        NativeSocket s = kInvalidSocket;
+        {
+            std::lock_guard<std::mutex> lock(sock_mutex_);
+            s = sock_;
+        }
+        if (s == kInvalidSocket || aborted_.load(std::memory_order_acquire)) {
+            if (error_out) *error_out = "Connection closed";
+            return false;
+        }
+
+#ifdef _WIN32
+        int got = ::recv(static_cast<SOCKET>(s),
+                         reinterpret_cast<char*>(rx_buf_.data()),
+                         static_cast<int>(rx_buf_.size()),
+                         0);
+        if (got < 0) {
+            int werr = WSAGetLastError();
+            if (werr == WSAEINTR || werr == WSAEWOULDBLOCK) continue;
+            if (error_out) *error_out = "Socket recv failed (" + std::to_string(werr) + ")";
+            return false;
+        }
+#else
+        ssize_t got = ::recv(static_cast<int>(s), rx_buf_.data(), rx_buf_.size(), 0);
+        if (got < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            if (error_out) *error_out = std::string("Socket recv failed: ") + std::strerror(errno);
+            return false;
+        }
+#endif
+        if (got == 0) {
+            if (error_out) *error_out = "Remote server closed connection";
+            return false;
+        }
+        bytes_received_.fetch_add(static_cast<uint64_t>(got), std::memory_order_relaxed);
+        rx_head_ = 0;
+        rx_tail_ = static_cast<size_t>(got);
+        last_progress = std::chrono::steady_clock::now();
+    }
+}
+
 bool RfbTransport::SendAll(const void* src, size_t len, std::string* error_out) {
     if (len == 0) return true;
     std::lock_guard<std::mutex> write_lock(send_mutex_);

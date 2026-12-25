@@ -88,6 +88,7 @@ ViewerApp::ViewerApp(AppOptions options) : options_(std::move(options)) {
     }
     key_mapper_.SetSwapCtrlCmd(options_.prefs.swap_ctrl_cmd);
     magic_overlay_.SetEnabled(options_.prefs.magic_typing);
+    helper_client_.SetPluginsEnabled(options_.plugins_enabled);
     audio_client_.SetSpeakerEnabled(options_.audio_enabled && options_.prefs.speaker_enabled);
     audio_client_.SetMicEnabled(options_.audio_enabled && options_.prefs.mic_enabled);
     if (options_.show_hud) {
@@ -678,8 +679,15 @@ void ViewerApp::StopSession() {
     CancelPendingAuth();
     wasapi_audio_.Stop();
     audio_client_.Stop();
+    ReleaseAllPluginInputs();
+    helper_client_.SetPluginMessageCallback(nullptr);
     helper_client_.SetClipboardCallback(nullptr);
     helper_client_.Stop();
+    {
+        std::lock_guard<std::mutex> lk(plugin_msg_mutex_);
+        pending_plugin_msgs_.clear();
+    }
+    plugin_state_.ResetAll();
     magic_overlay_.Dismiss();
     last_observed_cursor_gen_ = 0;
     last_helper_connected_ = false;
@@ -772,6 +780,18 @@ void ViewerApp::StartSession() {
         }
         if (hwnd_) {
             PostMessageW(hwnd_, kWmAppServerClipboard, 0, 0);
+        }
+    });
+
+    helper_client_.SetPluginMessageCallback([this](const PluginMessage& msg) {
+        {
+            std::lock_guard<std::mutex> lk(plugin_msg_mutex_);
+            if (pending_plugin_msgs_.size() < 256u) {
+                pending_plugin_msgs_.push_back(msg);
+            }
+        }
+        if (hwnd_) {
+            PostMessageW(hwnd_, kWmAppPluginMessage, 0, 0);
         }
     });
 
@@ -1053,9 +1073,93 @@ bool ViewerApp::IsPointOverHud(float x, float y) const noexcept {
     return false;
 }
 
+bool ViewerApp::HitTestPluginUi(float x, float y, PluginHitTarget* out) const {
+    for (auto it = hit_regions_.plugin_hits.rbegin(); it != hit_regions_.plugin_hits.rend(); ++it) {
+        if (it->rect.contains(x, y)) {
+            if (out) *out = *it;
+            return true;
+        }
+    }
+    return false;
+}
+
+void ViewerApp::DrainPluginMessages() {
+    std::vector<PluginMessage> batch;
+    {
+        std::lock_guard<std::mutex> lk(plugin_msg_mutex_);
+        batch.swap(pending_plugin_msgs_);
+    }
+    if (batch.empty()) return;
+    const uint64_t now_ms = NowMs();
+    bool changed = false;
+    for (auto& msg : batch) {
+        if (msg.kind == PluginMessage::Kind::UiUpsert) {
+            msg.surface.received_steady_ms = now_ms;
+        }
+        if (plugin_state_.ApplyMessage(msg)) {
+            changed = true;
+        }
+    }
+    if (changed) {
+        needs_render_ = true;
+    }
+}
+
+void ViewerApp::ReleaseAllPluginInputs() {
+    consumed_plugin_scans_.clear();
+    if (session_) {
+        for (const auto& kv : active_plugin_remaps_) {
+            for (auto it = kv.second.rbegin(); it != kv.second.rend(); ++it) {
+                session_->SendKeyEvent(*it, false);
+            }
+        }
+        for (const auto& kv : held_pointer_keysyms_) {
+            for (auto it = kv.second.rbegin(); it != kv.second.rend(); ++it) {
+                session_->SendKeyEvent(*it, false);
+            }
+        }
+    }
+    active_plugin_remaps_.clear();
+    held_pointer_keysyms_.clear();
+    plugin_wheel_accum_v_ = 0;
+    plugin_wheel_accum_h_ = 0;
+}
+
+void ViewerApp::EmitPluginKeysymSequence(uint32_t keysym,
+                                         bool ctrl,
+                                         bool alt,
+                                         bool shift,
+                                         bool super,
+                                         std::vector<uint32_t>* hold_out) {
+    if (!session_ || keysym == 0) return;
+    std::vector<uint32_t> mods;
+    if (ctrl) mods.push_back(rfb_keysym::kControlL);
+    if (alt) mods.push_back(rfb_keysym::kAltL);
+    if (shift) mods.push_back(rfb_keysym::kShiftL);
+    if (super) mods.push_back(rfb_keysym::kSuperL);
+    if (hold_out) {
+        hold_out->clear();
+        for (uint32_t m : mods) {
+            session_->SendKeyEvent(m, true);
+            hold_out->push_back(m);
+        }
+        session_->SendKeyEvent(keysym, true);
+        hold_out->push_back(keysym);
+    } else {
+        for (uint32_t m : mods) session_->SendKeyEvent(m, true);
+        session_->SendKeyEvent(keysym, true);
+        session_->SendKeyEvent(keysym, false);
+        for (auto it = mods.rbegin(); it != mods.rend(); ++it) session_->SendKeyEvent(*it, false);
+    }
+}
+
 void ViewerApp::HandleRemoteMouseMove(float x, float y) {
     if (!session_ || show_modal_) return;
     if (IsPointOverHud(x, y)) {
+        return;
+    }
+    PluginHitTarget hit{};
+    if (HitTestPluginUi(x, y, &hit)) {
         return;
     }
     uint16_t rx = 0, ry = 0;
@@ -1106,6 +1210,18 @@ void ViewerApp::HandleRemoteMouseWheel(float x, float y, int delta, bool horizon
     if (!session_ || show_modal_) return;
     if (IsPointOverHud(x, y)) return;
 
+    const RemoteTextContext ctx = helper_client_.GetSnapshot();
+    const bool secure = ctx.connected && ctx.secure;
+    const EffectiveInputProfile profile =
+        plugin_state_.ResolveInputProfile(ctx.connected ? ctx.scroll_context : 0u, secure);
+    float scale_mult = 1.0f;
+    if (profile.has_scroll_rule) {
+        if (profile.scroll_rule.swap_axes) {
+            horizontal = !horizontal;
+        }
+        scale_mult = horizontal ? profile.scroll_rule.scale_h : profile.scroll_rule.scale_v;
+    }
+
     renderer_.NotifyUserInteraction();
     if (magic_overlay_.active()) {
         magic_overlay_.OnBarrier(NowMs());
@@ -1113,20 +1229,55 @@ void ViewerApp::HandleRemoteMouseWheel(float x, float y, int delta, bool horizon
         needs_render_ = true;
     }
 
-    ScrollWheelAccumulator* accum = horizontal ? &wheel_accum_h_ : &wheel_accum_v_;
     const uint64_t now_ms = NowMs();
+    if (profile.has_scroll_rule &&
+        (profile.scroll_rule.mode == PluginScrollMode::WheelToKeysym ||
+         profile.scroll_rule.mode == PluginScrollMode::WheelToAction)) {
+        if (now_ms >= plugin_wheel_last_ms_ && (now_ms - plugin_wheel_last_ms_) > 250u) {
+            plugin_wheel_accum_v_ = 0;
+            plugin_wheel_accum_h_ = 0;
+        }
+        plugin_wheel_last_ms_ = now_ms;
+        int& acc = horizontal ? plugin_wheel_accum_h_ : plugin_wheel_accum_v_;
+        acc += delta;
+        while (std::abs(acc) >= 120) {
+            const bool up = (acc > 0);
+            acc += up ? -120 : 120;
+            const auto& sr = profile.scroll_rule;
+            if (sr.mode == PluginScrollMode::WheelToKeysym) {
+                const uint32_t sym = up ? sr.keysym_up : sr.keysym_down;
+                if (sym != 0) {
+                    EmitPluginKeysymSequence(sym, sr.mod_ctrl, sr.mod_alt, sr.mod_shift, sr.mod_super, nullptr);
+                }
+            } else {
+                const std::string& act = up ? sr.action_up : sr.action_down;
+                if (!act.empty()) {
+                    helper_client_.SendPluginEvent(sr.plugin_id, "wheel", "", act);
+                }
+            }
+        }
+        return;
+    }
+
+    int effective_delta = delta;
+    if (scale_mult != 1.0f && delta != 0) {
+        effective_delta = static_cast<int>(std::lround(static_cast<float>(delta) * scale_mult));
+        if (effective_delta == 0) effective_delta = (delta > 0) ? 1 : -1;
+    }
+
+    ScrollWheelAccumulator* accum = horizontal ? &wheel_accum_h_ : &wheel_accum_v_;
     const float scroll_speed = ClampScrollSpeed(options_.prefs.scroll_speed);
     uint16_t rx = 0, ry = 0;
     const bool mapped = MapClientToRemote(x, y, &rx, &ry);
     const auto notify_wheel = [&](int units, WheelSource source) {
         if (horizontal) {
             renderer_.NotifyHorizontalWheel(now_ms, units);
-        } else if (!mapped || remote_button_mask_ || !hit_regions_.remote_viewport.contains(x, y) ||
+        } else if (profile.ShouldSuppressPredictiveScroll() ||
+                   !mapped || remote_button_mask_ || !hit_regions_.remote_viewport.contains(x, y) ||
                    (GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_SHIFT) & 0x8000) ||
                    (GetKeyState(VK_MENU) & 0x8000) || session_->GetState() != SessionState::Connected) {
             renderer_.NotifyScrollInput(now_ms);
         } else {
-            const auto ctx = helper_client_.GetSnapshot();
             renderer_.SetScrollContext(ctx);
             renderer_.NotifyVerticalWheel(now_ms, units, source, rx, ry);
         }
@@ -1138,7 +1289,7 @@ void ViewerApp::HandleRemoteMouseWheel(float x, float y, int delta, bool horizon
     // inject native pixel-level macOS CGEvent scroll directly over port 5901 (0ms throttle,
     // smooth trackpad-like velocity & precision touchpad support).
     if (helper_client_.IsConnected() && magic_overlay_.helper_ax_trusted()) {
-        const int px = accum->AccumulatePixels(delta, now_ms, scroll_speed);
+        const int px = accum->AccumulatePixels(effective_delta, now_ms, scroll_speed);
         if (px == 0) return;
         // Win32 WM_MOUSEWHEEL: +delta = scroll up -> macOS CGEvent wheel1 > 0 = scroll up.
         // Win32 WM_MOUSEHWHEEL: +delta = scroll right -> macOS CGEvent wheel2 < 0 = scroll right.
@@ -1152,7 +1303,7 @@ void ViewerApp::HandleRemoteMouseWheel(float x, float y, int delta, bool horizon
 
     // Fallback path (no helper / no AX trust): RFB button 4/5/6/7 wheel clicks with
     // user scroll_speed scaling, 6ms pacing, and multi-click batching.
-    const int steps = accum->Accumulate(delta, now_ms, scroll_speed);
+    const int steps = accum->Accumulate(effective_delta, now_ms, scroll_speed);
     if (steps == 0) return;
 
     if (mapped) {
@@ -1257,6 +1408,7 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
             wheel_accum_v_.Reset();
             wheel_accum_h_.Reset();
             magic_overlay_.OnBarrier(NowMs());
+            ReleaseAllPluginInputs();
             if (session_) {
                 session_->FlushPendingKeys();
                 key_mapper_.ReleaseAll(session_.get());
@@ -1275,6 +1427,11 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
             pending_clipboard_retries_ = 5;
             next_clipboard_retry_ms_ = 0;
             ApplyPendingServerClipboard();
+            return 0;
+        }
+
+        case kWmAppPluginMessage: {
+            DrainPluginMessages();
             return 0;
         }
 
@@ -1476,6 +1633,28 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
                 return 0;
             }
 
+            {
+                const RemoteTextContext helper_snap = helper_client_.GetSnapshot();
+                const bool secure = helper_snap.connected && helper_snap.secure;
+                PluginHitTarget hit{};
+                if (!secure && HitTestPluginUi(mx, my, &hit)) {
+                    if (!hit.is_surface_body && !hit.action_id.empty()) {
+                        magic_overlay_.OnBarrier(NowMs());
+                        if (session_) session_->FlushPendingKeys();
+                        helper_client_.SendPluginEvent(hit.plugin_id, "action", hit.surface_id, hit.action_id);
+                    }
+                    needs_render_ = true;
+                    return 0;
+                }
+                std::vector<std::pair<std::string, std::string>> dismissed;
+                if (plugin_state_.DismissActionBars(&dismissed)) {
+                    for (const auto& d : dismissed) {
+                        helper_client_.SendPluginEvent(d.first, "dismiss", d.second, "");
+                    }
+                    needs_render_ = true;
+                }
+            }
+
             key_mapper_.CancelPendingTap();
             SetCapture(hwnd_);
             HandleRemoteMouseButton(mx, my, rfb_button::kLeft, true);
@@ -1534,6 +1713,27 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
                 const float mx = static_cast<float>(GET_X_LPARAM(lparam));
                 const float my = static_cast<float>(GET_Y_LPARAM(lparam));
                 if (!IsPointOverHud(mx, my)) {
+                    const RemoteTextContext ctx = helper_client_.GetSnapshot();
+                    const bool secure = ctx.connected && ctx.secure;
+                    const EffectiveInputProfile profile =
+                        plugin_state_.ResolveInputProfile(ctx.connected ? ctx.scroll_context : 0u, secure);
+                    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                    const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+                    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    if (const auto* pr = profile.MatchPointerButton(PluginPointerButton::Middle, ctrl, alt, shift)) {
+                        magic_overlay_.OnBarrier(NowMs());
+                        if (session_) session_->FlushPendingKeys();
+                        if (pr->kind == PluginPointerActionKind::TriggerAction) {
+                            helper_client_.SendPluginEvent(pr->plugin_id, "pointer", "", pr->action_id);
+                        } else if (pr->kind == PluginPointerActionKind::RemoteKeysymTap) {
+                            EmitPluginKeysymSequence(pr->keysym, pr->mod_ctrl, pr->mod_alt, pr->mod_shift, pr->mod_super, nullptr);
+                        } else if (pr->kind == PluginPointerActionKind::RemoteKeysymHold) {
+                            std::vector<uint32_t> held;
+                            EmitPluginKeysymSequence(pr->keysym, pr->mod_ctrl, pr->mod_alt, pr->mod_shift, pr->mod_super, &held);
+                            held_pointer_keysyms_[0] = std::move(held);
+                        }
+                        return 0;
+                    }
                     key_mapper_.CancelPendingTap();
                     SetCapture(hwnd_);
                     HandleRemoteMouseButton(mx, my, rfb_button::kMiddle, true);
@@ -1544,11 +1744,69 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
 
         case WM_MBUTTONUP: {
             if (!show_modal_) {
+                auto it = held_pointer_keysyms_.find(0);
+                if (it != held_pointer_keysyms_.end()) {
+                    if (session_) {
+                        for (auto rit = it->second.rbegin(); rit != it->second.rend(); ++rit) {
+                            session_->SendKeyEvent(*rit, false);
+                        }
+                    }
+                    held_pointer_keysyms_.erase(it);
+                    return 0;
+                }
                 HandleRemoteMouseButton(
                     static_cast<float>(GET_X_LPARAM(lparam)), static_cast<float>(GET_Y_LPARAM(lparam)), rfb_button::kMiddle, false);
                 if (remote_button_mask_ == 0) ReleaseCapture();
             }
             return 0;
+        }
+
+        case WM_XBUTTONDOWN: {
+            if (!show_modal_) {
+                const WORD xb = GET_XBUTTON_WPARAM(wparam);
+                const PluginPointerButton pbtn = (xb == XBUTTON2) ? PluginPointerButton::X2 : PluginPointerButton::X1;
+                const int key_id = (xb == XBUTTON2) ? 2 : 1;
+                const RemoteTextContext ctx = helper_client_.GetSnapshot();
+                const bool secure = ctx.connected && ctx.secure;
+                const EffectiveInputProfile profile =
+                    plugin_state_.ResolveInputProfile(ctx.connected ? ctx.scroll_context : 0u, secure);
+                const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+                const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                if (const auto* pr = profile.MatchPointerButton(pbtn, ctrl, alt, shift)) {
+                    magic_overlay_.OnBarrier(NowMs());
+                    if (session_) session_->FlushPendingKeys();
+                    if (pr->kind == PluginPointerActionKind::TriggerAction) {
+                        helper_client_.SendPluginEvent(pr->plugin_id, "pointer", "", pr->action_id);
+                    } else if (pr->kind == PluginPointerActionKind::RemoteKeysymTap) {
+                        EmitPluginKeysymSequence(pr->keysym, pr->mod_ctrl, pr->mod_alt, pr->mod_shift, pr->mod_super, nullptr);
+                    } else if (pr->kind == PluginPointerActionKind::RemoteKeysymHold) {
+                        std::vector<uint32_t> held;
+                        EmitPluginKeysymSequence(pr->keysym, pr->mod_ctrl, pr->mod_alt, pr->mod_shift, pr->mod_super, &held);
+                        held_pointer_keysyms_[key_id] = std::move(held);
+                    }
+                    return TRUE;
+                }
+            }
+            break;
+        }
+
+        case WM_XBUTTONUP: {
+            if (!show_modal_) {
+                const WORD xb = GET_XBUTTON_WPARAM(wparam);
+                const int key_id = (xb == XBUTTON2) ? 2 : 1;
+                auto it = held_pointer_keysyms_.find(key_id);
+                if (it != held_pointer_keysyms_.end()) {
+                    if (session_) {
+                        for (auto rit = it->second.rbegin(); rit != it->second.rend(); ++rit) {
+                            session_->SendKeyEvent(*rit, false);
+                        }
+                    }
+                    held_pointer_keysyms_.erase(it);
+                    return TRUE;
+                }
+            }
+            break;
         }
 
         case WM_MOUSEWHEEL: {
@@ -1694,6 +1952,65 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
             }
 
             if (session_) {
+                const bool win_down = ((GetKeyState(VK_LWIN) & 0x8000) != 0) ||
+                                      ((GetKeyState(VK_RWIN) & 0x8000) != 0);
+                const bool is_repeat = (lparam & (1LL << 30)) != 0;
+                const uint32_t scancode = (static_cast<uint32_t>(lparam) >> 16) & 0xFFu;
+                const bool extended = (lparam & (1LL << 24)) != 0;
+                const uint16_t scan_id = static_cast<uint16_t>((scancode & 0xFFu) | (extended ? 0x0100u : 0u));
+
+                const RemoteTextContext helper_snap = helper_client_.GetSnapshot();
+                const bool secure = helper_snap.connected && helper_snap.secure;
+
+                // Level 5: active generic plugin UI surface shortcuts (disabled under secure input).
+                if (!is_repeat && !secure) {
+                    PluginStateStore::ShortcutMatch sm{};
+                    if (plugin_state_.MatchSurfaceShortcut(
+                            static_cast<uint32_t>(wparam), ctrl, alt, shift, win_down, secure, &sm)) {
+                        magic_overlay_.OnBarrier(NowMs());
+                        session_->FlushPendingKeys();
+                        consumed_plugin_scans_.insert(scan_id);
+                        if (sm.is_dismiss) {
+                            std::vector<std::pair<std::string, std::string>> dismissed;
+                            (void)plugin_state_.DismissActionBars(&dismissed);
+                            for (const auto& d : dismissed) {
+                                helper_client_.SendPluginEvent(d.first, "dismiss", d.second, "");
+                            }
+                        } else {
+                            helper_client_.SendPluginEvent(sm.plugin_id, "action", sm.surface_id, sm.action_id);
+                        }
+                        needs_render_ = true;
+                        return 0;
+                    }
+                }
+
+                // Level 6: 0ms InputProfile key rules (disabled under secure input).
+                const EffectiveInputProfile profile =
+                    plugin_state_.ResolveInputProfile(helper_snap.connected ? helper_snap.scroll_context : 0u, secure);
+                if (!secure) {
+                    if (const auto* kr = profile.MatchKeyRule(
+                            static_cast<uint32_t>(wparam), ctrl, alt, shift, win_down)) {
+                        magic_overlay_.OnBarrier(NowMs());
+                        session_->FlushPendingKeys();
+                        if (kr->kind == PluginKeyRuleKind::TriggerAction) {
+                            if (!is_repeat) {
+                                helper_client_.SendPluginEvent(kr->plugin_id, "hotkey", "", kr->action_id);
+                            }
+                            consumed_plugin_scans_.insert(scan_id);
+                            return 0;
+                        }
+                        if (kr->kind == PluginKeyRuleKind::RemapKeysym) {
+                            if (!is_repeat) {
+                                std::vector<uint32_t> held;
+                                EmitPluginKeysymSequence(
+                                    kr->to_keysym, kr->to_ctrl, kr->to_alt, kr->to_shift, kr->to_super, &held);
+                                active_plugin_remaps_[scan_id] = std::move(held);
+                            }
+                            return 0;
+                        }
+                    }
+                }
+
                 renderer_.NotifyUserInteraction();
                 if (!magic_overlay_.active() &&
                     (wparam == VK_PRIOR || wparam == VK_NEXT || wparam == VK_UP || wparam == VK_DOWN ||
@@ -1703,7 +2020,7 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
                 // A second Tab while Command is held cycles the app chooser.
                 // Do not treat the chooser image as a new foreground window.
                 if (options_.predictive_switch && key_mapper_.IsRemoteAppSwitch(wparam)) {
-                    if (!app_chooser_open_ && !(lparam & (1LL << 30)) && !magic_overlay_.active() &&
+                    if (!app_chooser_open_ && !is_repeat && !magic_overlay_.active() &&
                         session_->GetState() == SessionState::Connected) {
                         const auto now = NowMs();
                         const auto gen = session_->GetFrameGeneration();
@@ -1719,8 +2036,17 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
                         session_->EnqueueSyncDelay(40u);
                     }
                 }
+                MagicTextOverlayEngine* magic_ptr = &magic_overlay_;
+                if (profile.ShouldSuppressMagicTyping()) {
+                    if (magic_overlay_.active()) {
+                        magic_overlay_.OnBarrier(NowMs());
+                        session_->FlushPendingKeys();
+                        needs_render_ = true;
+                    }
+                    magic_ptr = nullptr;
+                }
                 if (key_mapper_.HandleKeyDownWithMagic(session_.get(),
-                                                       &magic_overlay_,
+                                                       magic_ptr,
                                                        renderer_.last_fb_bgra(),
                                                        renderer_.remote_fb_width(),
                                                        renderer_.remote_fb_height(),
@@ -1738,6 +2064,20 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
         case WM_KEYUP:
         case WM_SYSKEYUP: {
             if (!show_modal_ && session_) {
+                const uint32_t scancode = (static_cast<uint32_t>(lparam) >> 16) & 0xFFu;
+                const bool extended = (lparam & (1LL << 24)) != 0;
+                const uint16_t scan_id = static_cast<uint16_t>((scancode & 0xFFu) | (extended ? 0x0100u : 0u));
+                if (consumed_plugin_scans_.erase(scan_id) > 0) {
+                    return 0;
+                }
+                auto remap_it = active_plugin_remaps_.find(scan_id);
+                if (remap_it != active_plugin_remaps_.end()) {
+                    for (auto rit = remap_it->second.rbegin(); rit != remap_it->second.rend(); ++rit) {
+                        session_->SendKeyEvent(*rit, false);
+                    }
+                    active_plugin_remaps_.erase(remap_it);
+                    return 0;
+                }
                 if (app_chooser_open_ && key_mapper_.IsCommandKey(wparam)) {
                     app_chooser_open_ = false;
                     renderer_.CommitAppSwitch(NowMs(), session_->GetFrameGeneration());
@@ -1943,6 +2283,15 @@ void ViewerApp::UpdateAnimationsAndTimers(uint64_t now_ms) {
     if (!show_modal_ && renderer_.AdvanceScrollAnimation(now_ms)) {
         needs_render_ = true;
     }
+    if (!show_modal_) {
+        if (plugin_state_.Tick(now_ms)) {
+            needs_render_ = true;
+        }
+        if (plugin_state_.HasActiveAnimations(now_ms) && now_ms - last_plugin_anim_tick_ms_ >= 33u) {
+            last_plugin_anim_tick_ms_ = now_ms;
+            needs_render_ = true;
+        }
+    }
     if (!show_modal_ && options_.prefs.frame_gen_mode != FrameGenMode::Off &&
         (renderer_.IsFrameGenAnimating(options_.prefs.frame_gen_mode, now_ms) ||
          renderer_.IsPeriodicLoopLocked(now_ms))) {
@@ -2025,6 +2374,11 @@ void ViewerApp::RenderNow() {
     ui.mic_enabled = options_.audio_enabled && options_.prefs.mic_enabled;
     ui.mic_capturing = wasapi_audio_.IsMicCapturing();
     ui.display_crop = active_display_crop_;
+    {
+        const RemoteTextContext helper_snap = helper_client_.GetSnapshot();
+        ui.plugin_surfaces = plugin_state_.SnapshotSurfaces();
+        ui.plugin_secure_suppressed = helper_snap.connected && helper_snap.secure;
+    }
 
     renderer_.RenderFrame(ui, &hit_regions_);
     if (ui.magic_overlay.active) {
@@ -2096,11 +2450,14 @@ int ViewerApp::Run(HINSTANCE hinstance) {
         const bool animating =
             std::fabs(hud_reveal_ - ((!show_modal_ && hud_wanted_) ? 1.0f : 0.0f)) > 0.004f ||
             scroll_animating || fg_animating || (!show_modal_ && magic_overlay_.active());
+        const bool plugin_animating = !show_modal_ && plugin_state_.HasActiveAnimations(now_ms);
         DWORD wait_ms = 200;
         if (renderer_.WaitingForSwitch()) {
             wait_ms = 8;
         } else if (animating) {
             wait_ms = (scroll_animating || fg_animating) ? 8 : 14;
+        } else if (plugin_animating) {
+            wait_ms = 33;
         } else if (pending_clipboard_retries_ > 0 || pending_local_clipboard_retries_ > 0) {
             wait_ms = 50;
         } else if (!show_modal_ && hud_wanted_) {

@@ -24,7 +24,119 @@ struct TrainerStatus: Decodable {
     }
 }
 
+private struct PluginsSettingsView: View {
+    @State private var manifests: [PluginManifest] = []
+    @State private var config = PluginsConfig()
+    @State private var status: PluginsStatusSnapshot? = nil
+    @State private var message = ""
+    @State private var failure = false
+    private let refresh = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
+
+    private func reload() {
+        manifests = PluginStore.discoverPlugins()
+        config = PluginStore.loadConfig()
+        status = PluginStore.loadStatus()
+    }
+
+    private func statusEntry(for id: String) -> PluginStatusEntry? {
+        status?.plugins.first(where: { $0.id == id })
+    }
+
+    private func togglePlugin(_ id: String, enabled: Bool) {
+        do {
+            try PluginStore.setEnabled(id, enabled: enabled)
+            config.enabled[id] = enabled
+            failure = false
+            message = enabled ? "\(id) 플러그인을 켰습니다." : "\(id) 플러그인을 껐습니다."
+            reload()
+        } catch {
+            failure = true
+            message = error.localizedDescription
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("앱별 확장 플러그인을 관리합니다. 새로 추가된 플러그인은 기본적으로 꺼져 있습니다.")
+                .font(.callout).foregroundStyle(.secondary)
+            if manifests.isEmpty {
+                VStack(spacing: 8) {
+                    Spacer()
+                    Image(systemName: "puzzlepiece.extension").font(.system(size: 32)).foregroundStyle(.secondary)
+                    Text("설치된 플러그인이 없습니다").font(.headline)
+                    Text(PluginStore.pluginsDir.path).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(manifests, id: \.id) { m in
+                            let st = statusEntry(for: m.id)
+                            let isOn = config.isEnabled(m.id)
+                            let stateLabel = st?.stateLabel ?? (isOn ? "대기 중" : "꺼짐")
+                            let lastError = st?.lastError ?? ""
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(alignment: .center, spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(m.name).font(.headline)
+                                            Text("v\(m.version)").font(.caption).foregroundStyle(.secondary)
+                                            Text(m.scopeLabel)
+                                                .font(.caption2)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.accentColor.opacity(0.14))
+                                                .cornerRadius(4)
+                                        }
+                                        Text("\(m.id) · \(m.capabilities.joined(separator: ", "))")
+                                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Text(stateLabel)
+                                        .font(.caption)
+                                        .foregroundColor(st?.state == "error" ? .red : (st?.connected == true ? .green : .secondary))
+                                        .help(lastError)
+                                    Toggle("", isOn: Binding(
+                                        get: { config.isEnabled(m.id) },
+                                        set: { togglePlugin(m.id, enabled: $0) }
+                                    ))
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    .accessibilityLabel("\(m.id) 플러그인")
+                                }
+                                if !m.description.isEmpty {
+                                    Text(m.description).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                }
+                                if !lastError.isEmpty {
+                                    Text(lastError).font(.caption).foregroundColor(.red).lineLimit(1)
+                                }
+                            }
+                            .padding(10)
+                            .background(Color(NSColor.controlBackgroundColor))
+                            .cornerRadius(8)
+                        }
+                    }
+                }
+            }
+            Divider()
+            HStack {
+                Text(message).font(.callout).foregroundColor(failure ? .red : .secondary).lineLimit(1)
+                Spacer()
+                Button("새로고침", action: reload)
+                Button("플러그인 폴더 열기") {
+                    try? PluginStore.ensurePrivateDir(PluginStore.pluginsDir)
+                    NSWorkspace.shared.open(PluginStore.pluginsDir)
+                }
+            }
+        }
+        .onAppear { reload() }
+        .onReceive(refresh) { _ in reload() }
+    }
+}
+
 private struct LearningSettings: View {
+    @State private var selectedTab: Int = CommandLine.arguments.contains("--plugins") ? 1 : 0
     @State private var trainer: TrainerStatus?
     @State private var draft = LearningConfig()
     @State private var state: LearningStatus?
@@ -163,21 +275,34 @@ private struct LearningSettings: View {
                     Text("mac-mirror").font(.title2.bold())
                     Text("개인화 학습 및 저장 공간").foregroundStyle(.secondary)
                 }
+                Spacer().frame(width: 12)
+                Picker("", selection: $selectedTab) {
+                    Text("학습").tag(0)
+                    Text("플러그인").tag(1)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 136)
                 Spacer()
-                if state?.trusted == false {
-                    Button(summary) {
-                        let binary = FileManager.default.homeDirectoryForCurrentUser
-                            .appendingPathComponent(".local/bin/mac-mirror-helper")
-                        if FileManager.default.fileExists(atPath: binary.path) {
-                            NSWorkspace.shared.activateFileViewerSelecting([binary])
-                        }
-                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
-                    }.help("Finder에 표시되는 mac-mirror-helper를 손쉬운 사용 목록에 추가하세요.")
-                } else {
-                    Text(summary).font(.callout).foregroundStyle(.secondary)
+                if selectedTab == 0 {
+                    if state?.trusted == false {
+                        Button(summary) {
+                            let binary = FileManager.default.homeDirectoryForCurrentUser
+                                .appendingPathComponent(".local/bin/mac-mirror-helper")
+                            if FileManager.default.fileExists(atPath: binary.path) {
+                                NSWorkspace.shared.activateFileViewerSelecting([binary])
+                            }
+                            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+                        }.help("Finder에 표시되는 mac-mirror-helper를 손쉬운 사용 목록에 추가하세요.")
+                    } else {
+                        Text(summary).font(.callout).foregroundStyle(.secondary)
+                    }
                 }
             }
             Divider()
+            if selectedTab == 1 {
+                PluginsSettingsView()
+            } else {
             HStack {
                 Toggle("앱 전환과 스크롤 패턴 학습", isOn: $draft.enabled).toggleStyle(.switch)
                 Spacer()
@@ -247,6 +372,7 @@ private struct LearningSettings: View {
                 Spacer()
                 Button("설정 저장") { save() }.keyboardShortcut(.defaultAction)
             }
+            }
         }
         .padding(24)
         .frame(width: 640, height: 550)
@@ -296,7 +422,7 @@ private final class SettingsDelegate: NSObject, NSApplicationDelegate {
 
 func runLearningCommands() {
     let args = CommandLine.arguments
-    if args.contains("--settings") || URL(fileURLWithPath: args[0]).lastPathComponent == "mac-mirror-settings" {
+    if args.contains("--settings") || args.contains("--plugins") || URL(fileURLWithPath: args[0]).lastPathComponent == "mac-mirror-settings" {
         let app = NSApplication.shared
         let delegate = SettingsDelegate()
         app.delegate = delegate

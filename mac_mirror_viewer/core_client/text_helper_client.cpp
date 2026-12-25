@@ -600,6 +600,22 @@ void TextHelperClient::SetClipboardCallback(std::function<void(const std::string
     clipboard_cb_ = std::move(cb);
 }
 
+void TextHelperClient::SetPluginMessageCallback(std::function<void(const PluginMessage& msg)> cb) {
+    std::lock_guard<std::mutex> lk(cb_mutex_);
+    plugin_cb_ = std::move(cb);
+}
+
+bool TextHelperClient::SendPluginEvent(const std::string& plugin_id,
+                                       const std::string& kind,
+                                       const std::string& surface_id,
+                                       const std::string& action_id) {
+    if (!connected_.load(std::memory_order_acquire) || !plugins_enabled_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const std::string cmd = FormatPluginEventJson(plugin_id, kind, surface_id, action_id);
+    return transport_.SendAll(cmd.data(), cmd.size());
+}
+
 bool TextHelperClient::SendClipboardUtf8(const std::string& utf8_text) {
     if (!connected_.load(std::memory_order_acquire)) {
         return false;
@@ -651,6 +667,11 @@ void TextHelperClient::WorkerMain(std::string host, uint16_t port, std::string s
         connected_.store(true, std::memory_order_release);
         line_buf.clear();
 
+        if (plugins_enabled_.load(std::memory_order_acquire)) {
+            const std::string hello = FormatPluginHelloJson();
+            (void)transport_.SendAll(hello.data(), hello.size());
+        }
+
         while (!stop_requested_.load(std::memory_order_acquire)) {
             int wr = transport_.WaitReadable(250, &err);
             if (wr < 0) {
@@ -659,44 +680,49 @@ void TextHelperClient::WorkerMain(std::string host, uint16_t port, std::string s
             if (wr == 0) {
                 continue;
             }
-            char ch = 0;
-            if (!transport_.ReadExact(&ch, 1, &err, 5000)) {
+            if (!transport_.ReadLine(&line_buf, 1536u * 1024u, &err, 5000)) {
                 break;
             }
-            if (ch == '\n') {
-                if (!line_buf.empty()) {
-                    std::string clip_utf8;
-                    if (ParseHelperClipboardJson(line_buf, &clip_utf8)) {
-                        std::function<void(const std::string&)> cb;
-                        {
-                            std::lock_guard<std::mutex> lk(cb_mutex_);
-                            cb = clipboard_cb_;
-                        }
-                        if (cb) {
-                            cb(clip_utf8);
-                        }
-                    } else {
-                        RemoteTextContext parsed{};
-                        if (ParseRemoteTextContextJson(line_buf, &parsed)) {
-                            std::lock_guard<std::mutex> lk(ctx_mutex_);
-                            parsed.seq = ++seq_counter_;
-                            // Do not reuse a cache across a password prompt or a loss of
-                            // accessibility, even if the UI missed that intermediate update.
-                            if (ctx_.switch_window && !parsed.switch_window) ++connection_epoch_;
-                            parsed.connection_epoch = connection_epoch_;
-                            parsed.updated_steady_ms = SteadyNowMs();
-                            ctx_ = std::move(parsed);
-                        }
-                    }
-                    line_buf.clear();
+            if (line_buf.empty()) {
+                continue;
+            }
+            PluginMessage plugin_msg{};
+            if (plugins_enabled_.load(std::memory_order_acquire) &&
+                ParsePluginMessageJson(line_buf, SteadyNowMs(), &plugin_msg)) {
+                std::function<void(const PluginMessage&)> cb;
+                {
+                    std::lock_guard<std::mutex> lk(cb_mutex_);
+                    cb = plugin_cb_;
                 }
-            } else if (ch != '\r') {
-                if (line_buf.size() < 1536u * 1024u) {
-                    line_buf.push_back(ch);
+                if (cb) {
+                    cb(plugin_msg);
+                }
+            } else {
+                std::string clip_utf8;
+                if (ParseHelperClipboardJson(line_buf, &clip_utf8)) {
+                    std::function<void(const std::string&)> cb;
+                    {
+                        std::lock_guard<std::mutex> lk(cb_mutex_);
+                        cb = clipboard_cb_;
+                    }
+                    if (cb) {
+                        cb(clip_utf8);
+                    }
                 } else {
-                    line_buf.clear();
+                    RemoteTextContext parsed{};
+                    if (ParseRemoteTextContextJson(line_buf, &parsed)) {
+                        std::lock_guard<std::mutex> lk(ctx_mutex_);
+                        parsed.seq = ++seq_counter_;
+                        // Do not reuse a cache across a password prompt or a loss of
+                        // accessibility, even if the UI missed that intermediate update.
+                        if (ctx_.switch_window && !parsed.switch_window) ++connection_epoch_;
+                        parsed.connection_epoch = connection_epoch_;
+                        parsed.updated_steady_ms = SteadyNowMs();
+                        ctx_ = std::move(parsed);
+                    }
                 }
             }
+            line_buf.clear();
         }
 
         transport_.Close();
@@ -704,6 +730,18 @@ void TextHelperClient::WorkerMain(std::string host, uint16_t port, std::string s
         {
             std::lock_guard<std::mutex> lk(ctx_mutex_);
             ctx_.connected = false;
+        }
+        {
+            std::function<void(const PluginMessage&)> cb;
+            {
+                std::lock_guard<std::mutex> lk(cb_mutex_);
+                cb = plugin_cb_;
+            }
+            if (cb) {
+                PluginMessage reset{};
+                reset.kind = PluginMessage::Kind::ResetAll;
+                cb(reset);
+            }
         }
 
         if (!stop_requested_.load(std::memory_order_acquire)) {

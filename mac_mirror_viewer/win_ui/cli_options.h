@@ -43,6 +43,7 @@ struct AppOptions {
     bool helper_enabled = true;
     uint16_t audio_port = 5902;
     bool audio_enabled = true;
+    bool plugins_enabled = true;
     bool predictive_scroll = true;  // Launch override only. No learned state in UI prefs.
     bool predictive_switch = true;
     UiPrefs prefs;

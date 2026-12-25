@@ -831,6 +831,15 @@ bool D3DRenderer::RenderFrame(const RenderUiState& state, UiHitRegions* out_regi
         DrawLoginModal(state, &regions);
     }
 
+    if (!state.show_modal && !state.plugin_surfaces.empty()) {
+        DrawPluginOverlays(state,
+                           &regions,
+                           static_cast<float>(crop_x),
+                           static_cast<float>(crop_y),
+                           static_cast<float>(crop_w),
+                           static_cast<float>(crop_h));
+    }
+
     if (!state.show_modal && state.hud_reveal > 0.005f) {
         DrawFloatingHud(state, &regions);
     }
@@ -1542,6 +1551,45 @@ void D3DRenderer::DrawFloatingHud(const RenderUiState& state, UiHitRegions* regi
                  RectF{px0, py, px1, pop.bottom - 8.0f * s},
                  RgbaHex(0x6D778F, 1.0f),
                  DWRITE_TEXT_ALIGNMENT_CENTER);
+}
+
+void D3DRenderer::DrawPluginOverlays(const RenderUiState& state,
+                                     UiHitRegions* regions,
+                                     float crop_x,
+                                     float crop_y,
+                                     float crop_w,
+                                     float crop_h) {
+    if (!regions) return;
+    PluginOverlayDrawInput in{};
+    in.width = width_;
+    in.height = height_;
+    in.dpi_scale = state.dpi_scale;
+    in.hud_reveal = state.hud_reveal;
+    in.mouse_x = state.mouse_x;
+    in.mouse_y = state.mouse_y;
+    in.now_ms = state.now_ms;
+    in.secure_suppressed = state.plugin_secure_suppressed;
+    in.remote_viewport = PluginRectF{
+        regions->remote_viewport.left,
+        regions->remote_viewport.top,
+        regions->remote_viewport.right,
+        regions->remote_viewport.bottom,
+    };
+    in.crop_x = crop_x;
+    in.crop_y = crop_y;
+    in.crop_w = crop_w;
+    in.crop_h = crop_h;
+    in.surfaces = &state.plugin_surfaces;
+    DrawPluginOverlaysD2D(d2d_factory_,
+                          d2d_rt_,
+                          brush_,
+                          round_stroke_,
+                          dwrite_factory_,
+                          fmt_hud_,
+                          fmt_hud_bold_,
+                          fmt_small_,
+                          in,
+                          &regions->plugin_hits);
 }
 
 bool D3DRenderer::EnsureMagicTextFormat(float font_px, bool monospace) {

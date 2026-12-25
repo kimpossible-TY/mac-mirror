@@ -28,6 +28,9 @@ try {
             }
         }
     }
+    $pluginViewer = Start-Process -FilePath "$root\mac-mirror-viewer.exe" -ArgumentList "--no-plugins --help" -RedirectStandardOutput help-plugins.txt -RedirectStandardError cli-errors-plugins.txt -Wait -PassThru
+    $result["plugins_off"] = $pluginViewer.ExitCode
+    if ($pluginViewer.ExitCode -ne 0 -or !(Select-String -Path help-plugins.txt -SimpleMatch '--no-plugins')) { throw 'Viewer CLI failed for --no-plugins' }
     $env:MAC_MIRROR_TEST_WARP = "1"
     $core = Start-Process -FilePath "$root\test_rfb_core.exe" -RedirectStandardOutput core.txt -RedirectStandardError errors.txt -Wait -PassThru
     $result.coreExit = $core.ExitCode

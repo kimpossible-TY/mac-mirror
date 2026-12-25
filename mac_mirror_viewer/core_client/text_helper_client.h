@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 
+#include "plugin_protocol.h"
 #include "rfb_session.h"
 #include "rfb_transport.h"
 
@@ -130,6 +131,18 @@ public:
     // Registers callback invoked on worker thread when Mac NSPasteboard changes.
     void SetClipboardCallback(std::function<void(const std::string& utf8_text)> cb);
 
+    // Enables/disables opt-in pv:1 plugin protocol negotiation on connect (default true).
+    void SetPluginsEnabled(bool enabled) noexcept { plugins_enabled_.store(enabled, std::memory_order_release); }
+
+    // Registers callback invoked on worker thread for pv:1 plugin messages and disconnect ResetAll.
+    void SetPluginMessageCallback(std::function<void(const PluginMessage& msg)> cb);
+
+    // Sends a pv:1 plugin_event command to mac-mirror-helper PluginBroker.
+    bool SendPluginEvent(const std::string& plugin_id,
+                         const std::string& kind,
+                         const std::string& surface_id,
+                         const std::string& action_id);
+
     // Sends lossless UTF-8 clipboard text to mac-mirror-helper (NSPasteboard.general).
     // Returns true if transmitted over an active helper connection, false to fall back to RFB ClientCutText.
     bool SendClipboardUtf8(const std::string& utf8_text);
@@ -160,6 +173,8 @@ private:
 
     std::mutex cb_mutex_;
     std::function<void(const std::string& utf8_text)> clipboard_cb_;
+    std::function<void(const PluginMessage& msg)> plugin_cb_;
+    std::atomic<bool> plugins_enabled_{true};
 };
 
 }  // namespace mac_mirror

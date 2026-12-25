@@ -412,6 +412,8 @@ bool ParseCommandLineArgs(const std::vector<std::string>& args, AppOptions* opti
             options->audio_enabled = true;
         } else if (flag == "--no-audio") {
             options->audio_enabled = false;
+        } else if (flag == "--no-plugins") {
+            options->plugins_enabled = false;
         } else if (flag == "--speaker") {
             options->prefs.speaker_enabled = true;
             options->speaker_set = true;
@@ -559,6 +561,7 @@ std::string FormatUsageText() {
            "  --no-helper                Disable Mac Accessibility helper connection (fallback only)\n"
            "  --audio-port <port>        Mac bidirectional audio TCP port (default: 5902)\n"
            "  --no-audio                 Disable bidirectional Mac speaker / Windows mic audio\n"
+           "  --no-plugins               Disable opt-in pv:1 plugin overlays and input profiles\n"
            "  --speaker / --no-speaker   Enable or mute Mac speaker playback on Windows (default: on)\n"
            "  --mic / --no-mic           Enable or mute Windows microphone forwarding to Mac (default: on)\n"
            "  --auto-user <username>     Automated test username (in-memory only)\n"

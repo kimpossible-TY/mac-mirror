@@ -20,6 +20,8 @@
 
 #include "frame_gen_mode.h"
 #include "magic_text_overlay.h"
+#include "plugin_overlay_renderer.h"
+#include "plugin_protocol.h"
 #include "rfb_session.h"
 #include "predictive_scroll.h"
 #include "scroll_compositor.h"
@@ -114,6 +116,10 @@ struct RenderUiState {
     // Main display crop in remote framebuffer pixel coordinates when Mac has multiple displays.
     // Empty (w == 0 || h == 0) renders the full framebuffer.
     Rect display_crop{};
+
+    // Generic pv:1 plugin UI primitives (card / badge / toast / action_bar).
+    std::vector<PluginSurface> plugin_surfaces;
+    bool plugin_secure_suppressed = false;
 };
 
 struct UiHitRegions {
@@ -143,6 +149,8 @@ struct UiHitRegions {
     RectF hud_keymap_button;
     RectF hud_window_button;
     RectF hud_exit_button;
+
+    std::vector<PluginHitTarget> plugin_hits;
 };
 
 class D3DRenderer {
@@ -281,6 +289,12 @@ private:
                         bool show_caret,
                         float dpi_scale);
     void DrawFloatingHud(const RenderUiState& state, UiHitRegions* regions);
+    void DrawPluginOverlays(const RenderUiState& state,
+                            UiHitRegions* regions,
+                            float crop_x,
+                            float crop_y,
+                            float crop_w,
+                            float crop_h);
     void DrawMagicTextOverlay(const RenderUiState& state,
                               const RectF& remote_viewport,
                               float crop_x,

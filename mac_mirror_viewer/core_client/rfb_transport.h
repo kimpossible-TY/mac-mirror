@@ -84,6 +84,14 @@ public:
                    std::string* error_out = nullptr,
                    int idle_timeout_ms = 12000);
 
+    // Reads a single '\n'-terminated line (stripping trailing '\r') using the buffered rx_buf_.
+    // Returns true with `out_line` populated on success (empty string if line exceeded max_bytes
+    // and was drained cleanly). Returns false on EOF, socket error, Abort(), or idle timeout.
+    bool ReadLine(std::string* out_line,
+                  size_t max_bytes,
+                  std::string* error_out = nullptr,
+                  int idle_timeout_ms = 12000);
+
     // Thread-safe atomic write of `len` bytes to the socket.
     bool SendAll(const void* src, size_t len, std::string* error_out = nullptr);
 

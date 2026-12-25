@@ -18,6 +18,7 @@ set(TEST_SOURCES
     "${RFB_CORE_DIR}/rfb_session.cpp"
     "${RFB_CORE_DIR}/rfb_transport.cpp"
     "${RFB_CORE_DIR}/text_helper_client.cpp"
+    "${RFB_CORE_DIR}/plugin_protocol.cpp"
     "${RFB_CORE_DIR}/audio_protocol.cpp"
     "${RFB_CORE_DIR}/audio_client.cpp"
     "${WIN_UI_DIR}/cli_options.cpp"
