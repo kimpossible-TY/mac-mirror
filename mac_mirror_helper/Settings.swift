@@ -2,7 +2,30 @@ import Combine
 import AppKit
 import SwiftUI
 
+struct TrainerStatus: Decodable {
+    let checked: Int
+    let status: String
+    let new: Int?
+    let trained: Int?
+
+    func label(_ switches: Int, backup: Bool) -> String {
+        if !backup { return "로컬 재학습 대기 · 자동 백업 꺼짐" }
+        if Date().timeIntervalSince1970 - Double(checked) > 900 { return "로컬 학습 서비스 확인 필요" }
+        switch status {
+        case "retry": return "로컬 학습 재시도 예정"
+        case "waiting_idle": return "로컬 학습 · 충전 및 유휴 대기"
+        case "awaiting_helper": return "로컬 모델 적용 대기"
+        case "rolled_back": return "로컬 모델 롤백 완료"
+        case "retained": return "로컬 평가 완료 · 기존 예측 유지"
+        default:
+            if trained == nil || switches < 200 { return "맥 자동 학습 · 앱 전환 \(switches) / 200건" }
+            return "맥 자동 학습 · 새 전환 \(new ?? 0) / 500건"
+        }
+    }
+}
+
 private struct LearningSettings: View {
+    @State private var trainer: TrainerStatus?
     @State private var draft = LearningConfig()
     @State private var state: LearningStatus?
     @State private var busy = false
@@ -19,6 +42,8 @@ private struct LearningSettings: View {
 
     private func reload() {
         guard let data = try? LearningStore.read(LearningStore.statusFile) else { return }
+        let url = LearningStore.home.appendingPathComponent("trainer-status.json")
+        trainer = try? JSONDecoder().decode(TrainerStatus.self, from: LearningStore.read(url))
         state = try? JSONDecoder().decode(LearningStatus.self, from: data)
     }
 
@@ -102,7 +127,7 @@ private struct LearningSettings: View {
             }
             let key = try LearningStore.key()
             try LearningStore.write(key.withUnsafeBytes { Data($0) }, to: url)
-            show("키를 내보냈습니다. Colab 세션에서만 불러오세요.")
+            show("복구 키를 내보냈습니다. 백업과 분리해 보관하세요.")
         } catch { show(error.localizedDescription, failed: true) }
     }
 
@@ -120,6 +145,7 @@ private struct LearningSettings: View {
     }
 
     private func trainingProgress(_ s: LearningStatus) -> String {
+        if let trainer { return trainer.label(s.transitions, backup: draft.autoBackup) }
         if s.transitions < 200 { return "Colab 준비 · 전환 \(s.transitions) / 200건" }
         guard draft.autoBackup, s.storageIssue.isEmpty, s.backupIssue.isEmpty,
               s.batches > 0, s.backupCount >= s.batches else {
@@ -192,7 +218,7 @@ private struct LearningSettings: View {
                 HStack {
                     Button("지금 백업", action: manualBackup).disabled(!initialized || draft.backup.isEmpty)
                     Button("백업 복원…") { restoring = true }.disabled(draft.backup.isEmpty)
-                    Button("Colab 키 내보내기…", action: exportKey).disabled(!initialized)
+                    Button("복구 키 내보내기…", action: exportKey).disabled(!initialized)
                     Spacer()
                     if let s = state, running && draft.autoBackup {
                         Text("백업 폴더 \(s.backupCount)개").foregroundStyle(.secondary)

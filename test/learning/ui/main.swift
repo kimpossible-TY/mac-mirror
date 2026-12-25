@@ -74,6 +74,16 @@ func cancelPanel(_ w: NSWindow, _ x: CGFloat, _ y: CGFloat, _ title: String) {
         let c = try LearningStore.config()
         check(c.enabled && c.autoBackup && c.root == primary && c.backup == backup &&
               c.days == 60 && c.limitMB == 256, "save location, limits, toggles")
+        var status = LearningStatus()
+        status.trusted = true
+        status.updated = Int(Date().timeIntervalSince1970)
+        status.transitions = 13
+        try LearningStore.write(LearningStore.encoder.encode(status), to: LearningStore.statusFile)
+        let json = Data("{\"checked\":\(status.updated),\"status\":\"collecting\"}".utf8)
+        try LearningStore.write(json, to: LearningStore.home.appendingPathComponent("trainer-status.json"))
+        let trainer = try JSONDecoder().decode(TrainerStatus.self, from: json)
+        check(trainer.label(13, backup: true).contains("13 / 200"), "local trainer progress")
+        try? await Task.sleep(nanoseconds: 2200000000)
         try capture(v, "saved")
     } else if phase == "verify" {
         check(fields.map { $0.stringValue } == [primary, "60", "256", backup] &&

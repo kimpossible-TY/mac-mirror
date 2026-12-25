@@ -782,6 +782,10 @@ let learner = LearningRuntime()
 var viewerLeases: [Int32: TimeInterval] = [:]
 #endif
 var port: UInt16 = 5901
+var audioPort: UInt16 = 5902
+var audioEnabled: Bool = true
+var autoSwitchAudio: Bool = true
+var selfTestAudio: Bool = false
 var bindHost: String = "0.0.0.0"
 var allowAny: Bool = false
 var checkPermsOnly: Bool = false
@@ -798,6 +802,18 @@ while idx < args.count {
             port = p
             idx += 1
         }
+    case "--audio-port":
+        if idx + 1 < args.count, let p = UInt16(args[idx + 1]), p > 0 {
+            audioPort = p
+            audioEnabled = true
+            idx += 1
+        }
+    case "--no-audio":
+        audioEnabled = false
+    case "--no-auto-switch-audio":
+        autoSwitchAudio = false
+    case "--self-test-audio":
+        selfTestAudio = true
     case "--bind":
         if idx + 1 < args.count {
             bindHost = args[idx + 1]
@@ -813,14 +829,18 @@ while idx < args.count {
         onceMode = true
     case "-h", "--help":
         print("""
-        mac-mirror-helper - macOS Accessibility & Input Source side-channel for mac-mirror
+        mac-mirror-helper - macOS Accessibility, Input Source & Audio side-channel for mac-mirror
         Options:
-          --port <port>        TCP listen port (default: 5901)
-          --bind <ip>          Bind IPv4 address (default: 0.0.0.0; accepts Tailscale/LAN/localhost)
-          --allow-any          Accept connections from any IPv4 source
-          --prompt-permission  Prompt macOS Accessibility permission dialog if not trusted
-          --check-permissions  Print Accessibility trust status and exit
-          --once               Print one JSON snapshot to stdout and exit
+          --port <port>            TCP listen port for accessibility/clipboard (default: 5901)
+          --audio-port <port>      TCP listen port for bidirectional audio (default: 5902)
+          --no-audio               Disable bidirectional audio bridge
+          --no-auto-switch-audio   Do not auto-switch macOS default audio input/output on connect
+          --bind <ip>              Bind IPv4 address (default: 0.0.0.0; accepts Tailscale/LAN/localhost)
+          --allow-any              Accept connections from any IPv4 source
+          --prompt-permission      Prompt macOS Accessibility permission dialog if not trusted
+          --check-permissions      Print Accessibility trust & audio driver status and exit
+          --self-test-audio        Run built-in ADPCM audio codec self-test and exit
+          --once                   Print one JSON snapshot to stdout and exit
         """)
         exit(0)
     default:
@@ -831,6 +851,12 @@ while idx < args.count {
 
 signal(SIGPIPE, SIG_IGN)
 
+if selfTestAudio {
+    let ok = AudioBridgeServer.runSelfTest()
+    print(ok ? "AudioSelfTest: PASSED" : "AudioSelfTest: FAILED")
+    exit(ok ? 0 : 1)
+}
+
 if promptPerms {
     let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
     _ = AXIsProcessTrustedWithOptions(opts)
@@ -838,7 +864,9 @@ if promptPerms {
 
 if checkPermsOnly {
     let trusted = AXIsProcessTrusted()
+    let drv = AudioBridgeServer.driverStatusSummary()
     print(trusted ? "Accessibility: GRANTED" : "Accessibility: NOT_GRANTED")
+    print((drv.micReady && drv.speakerReady) ? "AudioDriver: INSTALLED" : "AudioDriver: NOT_INSTALLED")
     exit(trusted ? 0 : 1)
 }
 
@@ -862,6 +890,31 @@ if !AXIsProcessTrusted() {
     fputs("  or re-run with --prompt-permission. Input language sync still works without it.\n", stderr)
 }
 fputs("mac-mirror-helper listening on \(bindHost):\(port) (Tailscale/LAN/localhost)\n", stderr)
+
+var audioBridge: AudioBridgeServer? = nil
+var signalSources: [DispatchSourceSignal] = []
+if audioEnabled && audioPort != port {
+    let bridge = AudioBridgeServer(
+        bindHost: bindHost,
+        port: audioPort,
+        allowAny: allowAny,
+        autoSwitchAudio: autoSwitchAudio
+    )
+    if bridge.start() {
+        audioBridge = bridge
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+        for sig in [SIGTERM, SIGINT] {
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: DispatchQueue.global(qos: .userInteractive))
+            src.setEventHandler {
+                audioBridge?.shutdown()
+                Darwin.exit(0)
+            }
+            src.resume()
+            signalSources.append(src)
+        }
+    }
+}
 
 final class ClipboardBridge {
     static let maxUtf8Bytes = 512 * 1024

@@ -131,7 +131,9 @@ std::string SerializeUiPrefsJson(const UiPrefs& prefs) {
         << "  \"frame_gen\": \"" << FrameGenModeToString(prefs.frame_gen_mode) << "\",\n"
         << "  \"fullscreen\": " << (prefs.fullscreen ? "true" : "false") << ",\n"
         << "  \"swap_ctrl_cmd\": " << (prefs.swap_ctrl_cmd ? "true" : "false") << ",\n"
-        << "  \"magic_typing\": " << (prefs.magic_typing ? "true" : "false") << "\n"
+        << "  \"magic_typing\": " << (prefs.magic_typing ? "true" : "false") << ",\n"
+        << "  \"speaker_enabled\": " << (prefs.speaker_enabled ? "true" : "false") << ",\n"
+        << "  \"mic_enabled\": " << (prefs.mic_enabled ? "true" : "false") << "\n"
         << "}\n";
     return oss.str();
 }
@@ -203,6 +205,24 @@ bool ParseUiPrefsJson(const std::string& json_text, UiPrefs* out_prefs) {
             parsed.magic_typing = true;
         } else if (json_text.compare(magic_pos, 5, "false") == 0) {
             parsed.magic_typing = false;
+        }
+    }
+
+    size_t spk_pos = FindJsonKeyColon(json_text, "speaker_enabled");
+    if (spk_pos != std::string::npos) {
+        if (json_text.compare(spk_pos, 4, "true") == 0) {
+            parsed.speaker_enabled = true;
+        } else if (json_text.compare(spk_pos, 5, "false") == 0) {
+            parsed.speaker_enabled = false;
+        }
+    }
+
+    size_t mic_pos = FindJsonKeyColon(json_text, "mic_enabled");
+    if (mic_pos != std::string::npos) {
+        if (json_text.compare(mic_pos, 4, "true") == 0) {
+            parsed.mic_enabled = true;
+        } else if (json_text.compare(mic_pos, 5, "false") == 0) {
+            parsed.mic_enabled = false;
         }
     }
 
@@ -380,6 +400,30 @@ bool ParseCommandLineArgs(const std::vector<std::string>& args, AppOptions* opti
             options->helper_enabled = true;
         } else if (flag == "--no-helper") {
             options->helper_enabled = false;
+        } else if (flag == "--audio-port") {
+            std::string val;
+            if (!consume_value(&val)) return false;
+            uint16_t ap = 0;
+            if (!ParsePortNumber(TrimAscii(val), &ap)) {
+                options->error_message = "Invalid --audio-port value: " + val;
+                return false;
+            }
+            options->audio_port = ap;
+            options->audio_enabled = true;
+        } else if (flag == "--no-audio") {
+            options->audio_enabled = false;
+        } else if (flag == "--speaker") {
+            options->prefs.speaker_enabled = true;
+            options->speaker_set = true;
+        } else if (flag == "--no-speaker") {
+            options->prefs.speaker_enabled = false;
+            options->speaker_set = true;
+        } else if (flag == "--mic") {
+            options->prefs.mic_enabled = true;
+            options->mic_set = true;
+        } else if (flag == "--no-mic") {
+            options->prefs.mic_enabled = false;
+            options->mic_set = true;
         } else if (flag == "--host") {
             std::string val;
             if (!consume_value(&val)) return false;
@@ -513,6 +557,10 @@ std::string FormatUsageText() {
            "  --no-magic-typing          Disable Magic Text Overlay\n"
            "  --helper-port <port>       Mac Accessibility helper TCP port (default: 5901)\n"
            "  --no-helper                Disable Mac Accessibility helper connection (fallback only)\n"
+           "  --audio-port <port>        Mac bidirectional audio TCP port (default: 5902)\n"
+           "  --no-audio                 Disable bidirectional Mac speaker / Windows mic audio\n"
+           "  --speaker / --no-speaker   Enable or mute Mac speaker playback on Windows (default: on)\n"
+           "  --mic / --no-mic           Enable or mute Windows microphone forwarding to Mac (default: on)\n"
            "  --auto-user <username>     Automated test username (in-memory only)\n"
            "  --auto-pass-env <ENV>      Read automated test password from ENV (in-memory only)\n"
            "  -h, --help                 Show this help message\n";

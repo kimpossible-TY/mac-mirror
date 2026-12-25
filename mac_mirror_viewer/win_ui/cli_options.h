@@ -31,6 +31,8 @@ struct UiPrefs {
     bool fullscreen = true;
     bool swap_ctrl_cmd = true;
     bool magic_typing = true;
+    bool speaker_enabled = true;
+    bool mic_enabled = true;
 };
 
 struct AppOptions {
@@ -39,6 +41,8 @@ struct AppOptions {
     std::string socks5_proxy;  // e.g. "127.0.0.1:1055"
     uint16_t helper_port = 5901;
     bool helper_enabled = true;
+    uint16_t audio_port = 5902;
+    bool audio_enabled = true;
     bool predictive_scroll = true;  // Launch override only. No learned state in UI prefs.
     bool predictive_switch = true;
     UiPrefs prefs;
@@ -50,6 +54,8 @@ struct AppOptions {
     bool fullscreen_set = false;
     bool swap_ctrl_cmd_set = false;
     bool magic_typing_set = false;
+    bool speaker_set = false;
+    bool mic_set = false;
 
     // Automated test hooks (in-memory only, never persisted to disk).
     std::string auto_user;

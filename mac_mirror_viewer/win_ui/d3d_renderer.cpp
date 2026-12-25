@@ -1168,11 +1168,11 @@ void D3DRenderer::DrawLoginModal(const RenderUiState& state, UiHitRegions* regio
 void D3DRenderer::DrawFloatingHud(const RenderUiState& state, UiHitRegions* regions) {
     const float cw = static_cast<float>(width_);
     const float base_s = std::clamp(state.dpi_scale, 0.75f, 4.0f);
-    // Fit comfortably even if user shrinks windowed mode to 640px.
-    const float s = std::min(base_s, std::max(0.46f, (cw - 24.0f) / 914.0f));
+    // Ultra-slim pill fits comfortably even in narrow windows.
+    const float s = std::min(base_s, std::max(0.55f, (cw - 24.0f) / 412.0f));
 
-    const float pill_w = 906.0f * s;
-    const float pill_h = 42.0f * s;
+    const float pill_w = 400.0f * s;
+    const float pill_h = 40.0f * s;
     const float target_top = 12.0f * s;
     const float hidden_top = -pill_h - 8.0f * s;
     const float ease = 1.0f - std::pow(1.0f - std::clamp(state.hud_reveal, 0.0f, 1.0f), 3.0f);
@@ -1198,15 +1198,15 @@ void D3DRenderer::DrawFloatingHud(const RenderUiState& state, UiHitRegions* regi
     d2d_rt_->DrawRoundedRectangle(pill_rr, brush_, 1.1f * s);
 
     const float cy = (pill.top + pill.bottom) * 0.5f;
-    float x = pill.left + 16.0f * s;
+    float x = pill.left + 14.0f * s;
 
     auto draw_divider = [&](float dx) {
         brush_->SetColor(RgbaHex(0x2B3347, 1.0f));
         d2d_rt_->DrawLine(
-            D2D1::Point2F(dx, cy - 10.0f * s), D2D1::Point2F(dx, cy + 10.0f * s), brush_, 1.0f * s);
+            D2D1::Point2F(dx, cy - 9.0f * s), D2D1::Point2F(dx, cy + 9.0f * s), brush_, 1.0f * s);
     };
 
-    // 1. [● XX FPS · XX ms]
+    // 1. Connection status dot only (green / amber / red)
     D2D1_COLOR_F dot_color = RgbaHex(0x22C55E, 1.0f);
     if (state.session_state != SessionState::Connected) {
         dot_color = RgbaHex(0xF59E0B, 1.0f);
@@ -1220,7 +1220,169 @@ void D3DRenderer::DrawFloatingHud(const RenderUiState& state, UiHitRegions* regi
     d2d_rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 5.0f * s, cy), 6.5f * s, 6.5f * s), brush_);
     brush_->SetColor(dot_color);
     d2d_rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 5.0f * s, cy), 4.0f * s, 4.0f * s), brush_);
+    x += 18.0f * s;
+    draw_divider(x);
+    x += 10.0f * s;
 
+    // 2. [스피커 / 음소거] & [마이크 / 마이크 끔]
+    RectF spk_btn{x, cy - 13.5f * s, x + 66.0f * s, cy + 13.5f * s};
+    regions->hud_speaker_button = spk_btn;
+    const bool spk_hover = spk_btn.contains(state.mouse_x, state.mouse_y);
+    const bool spk_ready = state.audio_connected && state.audio_driver_speaker_ready;
+    D2D1_ROUNDED_RECT spk_rr = D2D1::RoundedRect(ToD2DRect(spk_btn), 13.5f * s, 13.5f * s);
+    if (state.speaker_enabled) {
+        brush_->SetColor(spk_hover ? RgbaHex(0x1E3A4A, 1.0f) : RgbaHex(0x172B38, 1.0f));
+        d2d_rt_->FillRoundedRectangle(spk_rr, brush_);
+        brush_->SetColor(spk_ready ? RgbaHex(0x38BDF8, 0.80f) : RgbaHex(0x475569, 0.75f));
+        d2d_rt_->DrawRoundedRectangle(spk_rr, brush_, 1.0f * s);
+        DrawTextLine(L"스피커",
+                     fmt_hud_bold_,
+                     spk_btn,
+                     spk_ready ? RgbaHex(0x7DD3FC, 1.0f) : RgbaHex(0xB4C0D4, 1.0f),
+                     DWRITE_TEXT_ALIGNMENT_CENTER);
+    } else {
+        brush_->SetColor(spk_hover ? RgbaHex(0x293247, 1.0f) : RgbaHex(0x1D2332, 1.0f));
+        d2d_rt_->FillRoundedRectangle(spk_rr, brush_);
+        brush_->SetColor(RgbaHex(0x313B52, 1.0f));
+        d2d_rt_->DrawRoundedRectangle(spk_rr, brush_, 1.0f * s);
+        DrawTextLine(L"음소거",
+                     fmt_hud_,
+                     spk_btn,
+                     RgbaHex(0x8D97AD, 1.0f),
+                     DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+    x += 72.0f * s;
+
+    RectF mic_btn{x, cy - 13.5f * s, x + 72.0f * s, cy + 13.5f * s};
+    regions->hud_mic_button = mic_btn;
+    const bool mic_hover = mic_btn.contains(state.mouse_x, state.mouse_y);
+    const bool mic_ready = state.audio_connected && state.audio_driver_mic_ready;
+    D2D1_ROUNDED_RECT mic_rr = D2D1::RoundedRect(ToD2DRect(mic_btn), 13.5f * s, 13.5f * s);
+    if (state.mic_enabled && state.mic_capturing) {
+        brush_->SetColor(mic_hover ? RgbaHex(0x4D1E28, 1.0f) : RgbaHex(0x3B1820, 1.0f));
+        d2d_rt_->FillRoundedRectangle(mic_rr, brush_);
+        brush_->SetColor(RgbaHex(0xF87171, 0.90f));
+        d2d_rt_->DrawRoundedRectangle(mic_rr, brush_, 1.1f * s);
+        brush_->SetColor(RgbaHex(0xEF4444, 1.0f));
+        d2d_rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(mic_btn.left + 12.0f * s, cy), 3.4f * s, 3.4f * s), brush_);
+        DrawTextLine(L"마이크",
+                     fmt_hud_bold_,
+                     RectF{mic_btn.left + 14.0f * s, mic_btn.top, mic_btn.right - 4.0f * s, mic_btn.bottom},
+                     RgbaHex(0xFCA5A5, 1.0f),
+                     DWRITE_TEXT_ALIGNMENT_CENTER);
+    } else if (state.mic_enabled) {
+        brush_->SetColor(mic_hover ? RgbaHex(0x1E3A34, 1.0f) : RgbaHex(0x162D28, 1.0f));
+        d2d_rt_->FillRoundedRectangle(mic_rr, brush_);
+        brush_->SetColor(mic_ready ? RgbaHex(0x34D399, 0.80f) : RgbaHex(0x475569, 0.75f));
+        d2d_rt_->DrawRoundedRectangle(mic_rr, brush_, 1.0f * s);
+        DrawTextLine(L"마이크",
+                     fmt_hud_bold_,
+                     mic_btn,
+                     mic_ready ? RgbaHex(0x6EE7B7, 1.0f) : RgbaHex(0xB4C0D4, 1.0f),
+                     DWRITE_TEXT_ALIGNMENT_CENTER);
+    } else {
+        brush_->SetColor(mic_hover ? RgbaHex(0x293247, 1.0f) : RgbaHex(0x1D2332, 1.0f));
+        d2d_rt_->FillRoundedRectangle(mic_rr, brush_);
+        brush_->SetColor(RgbaHex(0x313B52, 1.0f));
+        d2d_rt_->DrawRoundedRectangle(mic_rr, brush_, 1.0f * s);
+        DrawTextLine(L"마이크 끔",
+                     fmt_hud_,
+                     mic_btn,
+                     RgbaHex(0x8D97AD, 1.0f),
+                     DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+    x += 82.0f * s;
+    draw_divider(x);
+    x += 10.0f * s;
+
+    // 3. [창모드 / 전체화면]
+    RectF win_btn{x, cy - 13.5f * s, x + 72.0f * s, cy + 13.5f * s};
+    regions->hud_window_button = win_btn;
+    const bool win_hover = win_btn.contains(state.mouse_x, state.mouse_y);
+    D2D1_ROUNDED_RECT win_rr = D2D1::RoundedRect(ToD2DRect(win_btn), 13.5f * s, 13.5f * s);
+    brush_->SetColor(win_hover ? RgbaHex(0x293247, 1.0f) : RgbaHex(0x1D2332, 1.0f));
+    d2d_rt_->FillRoundedRectangle(win_rr, brush_);
+    brush_->SetColor(RgbaHex(0x313B52, 1.0f));
+    d2d_rt_->DrawRoundedRectangle(win_rr, brush_, 1.0f * s);
+    DrawTextLine(state.fullscreen ? L"창모드" : L"전체화면",
+                 fmt_hud_,
+                 win_btn,
+                 RgbaHex(0xE4E9F5, 1.0f),
+                 DWRITE_TEXT_ALIGNMENT_CENTER);
+    x += 78.0f * s;
+
+    // 4. [⚙] Settings popover toggle
+    RectF gear_btn{x, cy - 13.5f * s, x + 30.0f * s, cy + 13.5f * s};
+    regions->hud_settings_button = gear_btn;
+    const bool gear_hover = gear_btn.contains(state.mouse_x, state.mouse_y);
+    D2D1_ROUNDED_RECT gear_rr = D2D1::RoundedRect(ToD2DRect(gear_btn), 13.5f * s, 13.5f * s);
+    brush_->SetColor(state.hud_settings_open ? RgbaHex(0x223252, 1.0f)
+                                             : (gear_hover ? RgbaHex(0x293247, 1.0f) : RgbaHex(0x1D2332, 1.0f)));
+    d2d_rt_->FillRoundedRectangle(gear_rr, brush_);
+    brush_->SetColor(state.hud_settings_open ? RgbaHex(0x4F8CFF, 0.90f) : RgbaHex(0x313B52, 1.0f));
+    d2d_rt_->DrawRoundedRectangle(gear_rr, brush_, 1.0f * s);
+    DrawGearIcon((gear_btn.left + gear_btn.right) * 0.5f,
+                 cy,
+                 6.8f * s,
+                 state.hud_settings_open ? RgbaHex(0x82B1FF, 1.0f) : RgbaHex(0xC2CBDE, 1.0f),
+                 1.45f * s);
+    x += 38.0f * s;
+    draw_divider(x);
+    x += 10.0f * s;
+
+    // 5. [종료]
+    RectF quit_btn{x, cy - 13.5f * s, x + 54.0f * s, cy + 13.5f * s};
+    regions->hud_exit_button = quit_btn;
+    const bool quit_hover = quit_btn.contains(state.mouse_x, state.mouse_y);
+    D2D1_ROUNDED_RECT quit_rr = D2D1::RoundedRect(ToD2DRect(quit_btn), 13.5f * s, 13.5f * s);
+    brush_->SetColor(quit_hover ? RgbaHex(0x3F1D28, 1.0f) : RgbaHex(0x271820, 1.0f));
+    d2d_rt_->FillRoundedRectangle(quit_rr, brush_);
+    brush_->SetColor(RgbaHex(0x612938, 1.0f));
+    d2d_rt_->DrawRoundedRectangle(quit_rr, brush_, 1.0f * s);
+    DrawTextLine(L"종료",
+                 fmt_hud_bold_,
+                 quit_btn,
+                 RgbaHex(0xFF8090, 1.0f),
+                 DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    // Collapsible ⚙ Settings Popover (secondary controls tucked cleanly out of the main bar)
+    if (!state.hud_settings_open || state.hud_reveal < 0.35f) {
+        return;
+    }
+
+    const float pop_w = std::min(cw - 24.0f * s, 296.0f * s);
+    const float pop_h = 264.0f * s;
+    const float pop_top = pill.bottom + 8.0f * s;
+    const float pop_left = std::clamp(
+        pill.right - pop_w, 12.0f * s, std::max(12.0f * s, cw - pop_w - 12.0f * s));
+    RectF pop{pop_left, pop_top, pop_left + pop_w, pop_top + pop_h};
+    regions->hud_settings_popover = pop;
+
+    // Soft popover shadow + frosted dark glass card
+    D2D1_ROUNDED_RECT pop_sh = D2D1::RoundedRect(
+        D2D1::RectF(pop.left - 4.0f * s, pop.top + 5.0f * s, pop.right + 4.0f * s, pop.bottom + 9.0f * s),
+        16.0f * s,
+        16.0f * s);
+    brush_->SetColor(RgbaHex(0x000000, 0.45f));
+    d2d_rt_->FillRoundedRectangle(pop_sh, brush_);
+
+    D2D1_ROUNDED_RECT pop_rr = D2D1::RoundedRect(ToD2DRect(pop), 14.0f * s, 14.0f * s);
+    brush_->SetColor(RgbaHex(0x141822, 0.97f));
+    d2d_rt_->FillRoundedRectangle(pop_rr, brush_);
+    brush_->SetColor(RgbaHex(0x2E374D, 1.0f));
+    d2d_rt_->DrawRoundedRectangle(pop_rr, brush_, 1.1f * s);
+
+    const float px0 = pop.left + 16.0f * s;
+    const float px1 = pop.right - 16.0f * s;
+    const float track_w = std::max(40.0f * s, px1 - px0);
+    const float track_h = 4.0f * s;
+    float py = pop.top + 14.0f * s;
+
+    // Popover Header: title on left, subtle FPS/RTT diagnostics on right
+    DrawTextLine(L"설정",
+                 fmt_hud_bold_,
+                 RectF{px0, py, px0 + 80.0f * s, py + 20.0f * s},
+                 RgbaHex(0xEDF1FA, 1.0f));
     char stat_buf[64] = {};
     if (state.stats.frames_received > 0) {
         std::snprintf(stat_buf,
@@ -1232,30 +1394,35 @@ void D3DRenderer::DrawFloatingHud(const RenderUiState& state, UiHitRegions* regi
         std::snprintf(stat_buf, sizeof(stat_buf), "-- FPS \xC2\xB7 -- ms");
     }
     DrawTextLine(Utf8ToWideLocal(stat_buf),
-                 fmt_hud_bold_,
-                 RectF{x + 15.0f * s, pill.top, x + 130.0f * s, pill.bottom},
-                 RgbaHex(0xEDF1FA, 1.0f));
-    x += 134.0f * s;
-    draw_divider(x);
-    x += 12.0f * s;
+                 fmt_small_,
+                 RectF{px0 + 80.0f * s, py, px1, py + 20.0f * s},
+                 RgbaHex(0x8B95AC, 1.0f),
+                 DWRITE_TEXT_ALIGNMENT_TRAILING);
+    py += 26.0f * s;
 
-    // 2. [커서 ━━●━━ 1.8x]
-    DrawTextLine(L"커서",
+    brush_->SetColor(RgbaHex(0x252C3E, 1.0f));
+    d2d_rt_->DrawLine(D2D1::Point2F(px0, py), D2D1::Point2F(px1, py), brush_, 1.0f * s);
+    py += 10.0f * s;
+
+    // Row 1: 커서 크기 slider
+    DrawTextLine(L"커서 크기",
                  fmt_hud_,
-                 RectF{x, pill.top, x + 30.0f * s, pill.bottom},
+                 RectF{px0, py, px0 + 120.0f * s, py + 18.0f * s},
                  RgbaHex(0xAEB8CE, 1.0f));
-    x += 34.0f * s;
+    char scale_txt[32] = {};
+    std::snprintf(scale_txt, sizeof(scale_txt), "%.1fx", static_cast<double>(ClampCursorScale(state.cursor_scale)));
+    DrawTextLine(Utf8ToWideLocal(scale_txt),
+                 fmt_hud_bold_,
+                 RectF{px1 - 60.0f * s, py, px1, py + 18.0f * s},
+                 RgbaHex(0x88B8FF, 1.0f),
+                 DWRITE_TEXT_ALIGNMENT_TRAILING);
+    py += 26.0f * s;
 
-    const float track_w = 94.0f * s;
-    const float track_h = 4.0f * s;
-    RectF track{x, cy - track_h * 0.5f, x + track_w, cy + track_h * 0.5f};
+    RectF track{px0, py - track_h * 0.5f, px0 + track_w, py + track_h * 0.5f};
     regions->hud_slider_track = track;
-    regions->hud_slider_hit_box = RectF{x - 6.0f * s, pill.top + 4.0f * s, x + track_w + 6.0f * s, pill.bottom - 4.0f * s};
-
-    D2D1_ROUNDED_RECT track_bg = D2D1::RoundedRect(ToD2DRect(track), 2.0f * s, 2.0f * s);
+    regions->hud_slider_hit_box = RectF{px0 - 6.0f * s, py - 12.0f * s, px1 + 6.0f * s, py + 12.0f * s};
     brush_->SetColor(RgbaHex(0x2B3347, 1.0f));
-    d2d_rt_->FillRoundedRectangle(track_bg, brush_);
-
+    d2d_rt_->FillRoundedRectangle(D2D1::RoundedRect(ToD2DRect(track), 2.0f * s, 2.0f * s), brush_);
     const float norm = (ClampCursorScale(state.cursor_scale) - 1.0f) / 3.0f;
     const float thumb_x = track.left + norm * track_w;
     RectF active_track{track.left, track.top, thumb_x, track.bottom};
@@ -1263,99 +1430,60 @@ void D3DRenderer::DrawFloatingHud(const RenderUiState& state, UiHitRegions* regi
         brush_->SetColor(RgbaHex(0x4F8CFF, 1.0f));
         d2d_rt_->FillRoundedRectangle(D2D1::RoundedRect(ToD2DRect(active_track), 2.0f * s, 2.0f * s), brush_);
     }
-
     const bool slider_hover =
         state.dragging_cursor_slider || regions->hud_slider_hit_box.contains(state.mouse_x, state.mouse_y);
     const float thumb_r = (slider_hover ? 6.8f : 5.6f) * s;
     brush_->SetColor(RgbaHex(0x4F8CFF, 0.30f));
-    d2d_rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumb_x, cy), thumb_r + 2.5f * s, thumb_r + 2.5f * s), brush_);
+    d2d_rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumb_x, py), thumb_r + 2.5f * s, thumb_r + 2.5f * s), brush_);
     brush_->SetColor(RgbaHex(0xFFFFFF, 1.0f));
-    d2d_rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumb_x, cy), thumb_r, thumb_r), brush_);
+    d2d_rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumb_x, py), thumb_r, thumb_r), brush_);
+    py += 18.0f * s;
 
-    x += track_w + 8.0f * s;
-    char scale_txt[32] = {};
-    std::snprintf(scale_txt, sizeof(scale_txt), "%.1fx", static_cast<double>(ClampCursorScale(state.cursor_scale)));
-    DrawTextLine(Utf8ToWideLocal(scale_txt),
-                 fmt_hud_bold_,
-                 RectF{x, pill.top, x + 38.0f * s, pill.bottom},
-                 RgbaHex(0x88B8FF, 1.0f));
-    x += 42.0f * s;
-    draw_divider(x);
-    x += 10.0f * s;
-
-    // 2b. [스크롤 ━━●━━ 2.0x]
-    DrawTextLine(L"스크롤",
+    // Row 2: 스크롤 속도 slider
+    DrawTextLine(L"스크롤 속도",
                  fmt_hud_,
-                 RectF{x, pill.top, x + 42.0f * s, pill.bottom},
+                 RectF{px0, py, px0 + 120.0f * s, py + 18.0f * s},
                  RgbaHex(0xAEB8CE, 1.0f));
-    x += 44.0f * s;
+    char scroll_txt[32] = {};
+    std::snprintf(scroll_txt, sizeof(scroll_txt), "%.1fx", static_cast<double>(ClampScrollSpeed(state.scroll_speed)));
+    DrawTextLine(Utf8ToWideLocal(scroll_txt),
+                 fmt_hud_bold_,
+                 RectF{px1 - 60.0f * s, py, px1, py + 18.0f * s},
+                 RgbaHex(0x6EE7B7, 1.0f),
+                 DWRITE_TEXT_ALIGNMENT_TRAILING);
+    py += 26.0f * s;
 
-    const float strack_w = 82.0f * s;
-    RectF strack{x, cy - track_h * 0.5f, x + strack_w, cy + track_h * 0.5f};
+    RectF strack{px0, py - track_h * 0.5f, px0 + track_w, py + track_h * 0.5f};
     regions->hud_scroll_slider_track = strack;
-    regions->hud_scroll_slider_hit_box =
-        RectF{x - 6.0f * s, pill.top + 4.0f * s, x + strack_w + 6.0f * s, pill.bottom - 4.0f * s};
-
-    D2D1_ROUNDED_RECT strack_bg = D2D1::RoundedRect(ToD2DRect(strack), 2.0f * s, 2.0f * s);
+    regions->hud_scroll_slider_hit_box = RectF{px0 - 6.0f * s, py - 12.0f * s, px1 + 6.0f * s, py + 12.0f * s};
     brush_->SetColor(RgbaHex(0x2B3347, 1.0f));
-    d2d_rt_->FillRoundedRectangle(strack_bg, brush_);
-
+    d2d_rt_->FillRoundedRectangle(D2D1::RoundedRect(ToD2DRect(strack), 2.0f * s, 2.0f * s), brush_);
     const float snorm = (ClampScrollSpeed(state.scroll_speed) - 0.5f) / 4.5f;
-    const float sthumb_x = strack.left + snorm * strack_w;
+    const float sthumb_x = strack.left + snorm * track_w;
     RectF sactive_track{strack.left, strack.top, sthumb_x, strack.bottom};
     if (!sactive_track.empty()) {
         brush_->SetColor(RgbaHex(0x34D399, 1.0f));
         d2d_rt_->FillRoundedRectangle(D2D1::RoundedRect(ToD2DRect(sactive_track), 2.0f * s, 2.0f * s), brush_);
     }
-
     const bool sslider_hover =
         state.dragging_scroll_slider || regions->hud_scroll_slider_hit_box.contains(state.mouse_x, state.mouse_y);
     const float sthumb_r = (sslider_hover ? 6.8f : 5.6f) * s;
     brush_->SetColor(RgbaHex(0x34D399, 0.30f));
-    d2d_rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sthumb_x, cy), sthumb_r + 2.5f * s, sthumb_r + 2.5f * s), brush_);
+    d2d_rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sthumb_x, py), sthumb_r + 2.5f * s, sthumb_r + 2.5f * s), brush_);
     brush_->SetColor(RgbaHex(0xFFFFFF, 1.0f));
-    d2d_rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sthumb_x, cy), sthumb_r, sthumb_r), brush_);
+    d2d_rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sthumb_x, py), sthumb_r, sthumb_r), brush_);
+    py += 18.0f * s;
 
-    x += strack_w + 8.0f * s;
-    char scroll_txt[32] = {};
-    std::snprintf(scroll_txt, sizeof(scroll_txt), "%.1fx", static_cast<double>(ClampScrollSpeed(state.scroll_speed)));
-    DrawTextLine(Utf8ToWideLocal(scroll_txt),
-                 fmt_hud_bold_,
-                 RectF{x, pill.top, x + 38.0f * s, pill.bottom},
-                 RgbaHex(0x6EE7B7, 1.0f));
-    x += 40.0f * s;
-    draw_divider(x);
-    x += 10.0f * s;
+    brush_->SetColor(RgbaHex(0x252C3E, 1.0f));
+    d2d_rt_->DrawLine(D2D1::Point2F(px0, py), D2D1::Point2F(px1, py), brush_, 1.0f * s);
+    py += 10.0f * s;
 
-    // 3. [Adaptive / Sharp / Turbo]
-    RectF q_btn{x, cy - 14.0f * s, x + 84.0f * s, cy + 14.0f * s};
-    regions->hud_quality_button = q_btn;
-    const bool q_hover = q_btn.contains(state.mouse_x, state.mouse_y);
-    D2D1_COLOR_F q_accent = RgbaHex(0x38BDF8, 1.0f);
-    if (state.stats.quality_mode == QualityMode::Sharp) {
-        q_accent = RgbaHex(0xA78BFA, 1.0f);
-    } else if (state.stats.quality_mode == QualityMode::Turbo) {
-        q_accent = RgbaHex(0x34D399, 1.0f);
-    }
-    D2D1_ROUNDED_RECT q_rr = D2D1::RoundedRect(ToD2DRect(q_btn), 14.0f * s, 14.0f * s);
-    brush_->SetColor(q_hover ? RgbaHex(0x253048, 1.0f) : RgbaHex(0x1C2334, 1.0f));
-    d2d_rt_->FillRoundedRectangle(q_rr, brush_);
-    brush_->SetColor(D2D1::ColorF(q_accent.r, q_accent.g, q_accent.b, 0.65f));
-    d2d_rt_->DrawRoundedRectangle(q_rr, brush_, 1.0f * s);
-    DrawTextLine(Utf8ToWideLocal(QualityModeToString(state.stats.quality_mode)),
-                 fmt_hud_bold_,
-                 q_btn,
-                 q_accent,
-                 DWRITE_TEXT_ALIGNMENT_CENTER);
-    x += 94.0f * s;
-    draw_divider(x);
-    x += 10.0f * s;
-
-    // FrameGen (auto-bypassed at high FPS) and Magic Typing run automatically in the background
-    // without cluttering the HUD; power users can still override them via hotkeys or CLI flags.
-
-    // 4. [Ctrl↔⌘ / Ctrl=Ctrl] modifier swap toggle
-    RectF km_btn{x, cy - 14.0f * s, x + 78.0f * s, cy + 14.0f * s};
+    // Row 3: 단축키 매핑 (Ctrl↔⌘)
+    DrawTextLine(L"단축키 매핑",
+                 fmt_hud_,
+                 RectF{px0, py, px1 - 104.0f * s, py + 28.0f * s},
+                 RgbaHex(0xAEB8CE, 1.0f));
+    RectF km_btn{px1 - 96.0f * s, py, px1, py + 28.0f * s};
     regions->hud_keymap_button = km_btn;
     const bool km_hover = km_btn.contains(state.mouse_x, state.mouse_y);
     D2D1_ROUNDED_RECT km_rr = D2D1::RoundedRect(ToD2DRect(km_btn), 14.0f * s, 14.0f * s);
@@ -1380,41 +1508,39 @@ void D3DRenderer::DrawFloatingHud(const RenderUiState& state, UiHitRegions* regi
                      RgbaHex(0xAEB8CE, 1.0f),
                      DWRITE_TEXT_ALIGNMENT_CENTER);
     }
-    x += 88.0f * s;
-    draw_divider(x);
-    x += 10.0f * s;
+    py += 36.0f * s;
 
-    // 5. [창모드 / 전체화면]
-    RectF win_btn{x, cy - 14.0f * s, x + 76.0f * s, cy + 14.0f * s};
-    regions->hud_window_button = win_btn;
-    const bool win_hover = win_btn.contains(state.mouse_x, state.mouse_y);
-    D2D1_ROUNDED_RECT win_rr = D2D1::RoundedRect(ToD2DRect(win_btn), 14.0f * s, 14.0f * s);
-    brush_->SetColor(win_hover ? RgbaHex(0x293247, 1.0f) : RgbaHex(0x1D2332, 1.0f));
-    d2d_rt_->FillRoundedRectangle(win_rr, brush_);
-    brush_->SetColor(RgbaHex(0x313B52, 1.0f));
-    d2d_rt_->DrawRoundedRectangle(win_rr, brush_, 1.0f * s);
-    DrawTextLine(state.fullscreen ? L"창모드" : L"전체화면",
+    // Row 4: 화질 모드 (Adaptive / Sharp / Turbo)
+    DrawTextLine(L"화질 모드",
                  fmt_hud_,
-                 win_btn,
-                 RgbaHex(0xE4E9F5, 1.0f),
-                 DWRITE_TEXT_ALIGNMENT_CENTER);
-    x += 86.0f * s;
-    draw_divider(x);
-    x += 10.0f * s;
-
-    // 5. [종료]
-    RectF quit_btn{x, cy - 14.0f * s, x + 58.0f * s, cy + 14.0f * s};
-    regions->hud_exit_button = quit_btn;
-    const bool quit_hover = quit_btn.contains(state.mouse_x, state.mouse_y);
-    D2D1_ROUNDED_RECT quit_rr = D2D1::RoundedRect(ToD2DRect(quit_btn), 14.0f * s, 14.0f * s);
-    brush_->SetColor(quit_hover ? RgbaHex(0x3F1D28, 1.0f) : RgbaHex(0x271820, 1.0f));
-    d2d_rt_->FillRoundedRectangle(quit_rr, brush_);
-    brush_->SetColor(RgbaHex(0x612938, 1.0f));
-    d2d_rt_->DrawRoundedRectangle(quit_rr, brush_, 1.0f * s);
-    DrawTextLine(L"종료",
+                 RectF{px0, py, px1 - 104.0f * s, py + 28.0f * s},
+                 RgbaHex(0xAEB8CE, 1.0f));
+    RectF q_btn{px1 - 96.0f * s, py, px1, py + 28.0f * s};
+    regions->hud_quality_button = q_btn;
+    const bool q_hover = q_btn.contains(state.mouse_x, state.mouse_y);
+    D2D1_COLOR_F q_accent = RgbaHex(0x38BDF8, 1.0f);
+    if (state.stats.quality_mode == QualityMode::Sharp) {
+        q_accent = RgbaHex(0xA78BFA, 1.0f);
+    } else if (state.stats.quality_mode == QualityMode::Turbo) {
+        q_accent = RgbaHex(0x34D399, 1.0f);
+    }
+    D2D1_ROUNDED_RECT q_rr = D2D1::RoundedRect(ToD2DRect(q_btn), 14.0f * s, 14.0f * s);
+    brush_->SetColor(q_hover ? RgbaHex(0x253048, 1.0f) : RgbaHex(0x1C2334, 1.0f));
+    d2d_rt_->FillRoundedRectangle(q_rr, brush_);
+    brush_->SetColor(D2D1::ColorF(q_accent.r, q_accent.g, q_accent.b, 0.65f));
+    d2d_rt_->DrawRoundedRectangle(q_rr, brush_, 1.0f * s);
+    DrawTextLine(Utf8ToWideLocal(QualityModeToString(state.stats.quality_mode)),
                  fmt_hud_bold_,
-                 quit_btn,
-                 RgbaHex(0xFF8090, 1.0f),
+                 q_btn,
+                 q_accent,
+                 DWRITE_TEXT_ALIGNMENT_CENTER);
+    py += 36.0f * s;
+
+    // Footer shortcut hint
+    DrawTextLine(L"Ctrl+Alt+A 스피커 · M 마이크 · F 창모드",
+                 fmt_small_,
+                 RectF{px0, py, px1, pop.bottom - 8.0f * s},
+                 RgbaHex(0x6D778F, 1.0f),
                  DWRITE_TEXT_ALIGNMENT_CENTER);
 }
 

@@ -52,6 +52,7 @@ if(WIN32)
     set(WIN_UI_SOURCES
         "${CMAKE_CURRENT_SOURCE_DIR}/win_ui/cli_options.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/win_ui/d3d_renderer.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/win_ui/wasapi_audio.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/win_ui/viewer_app.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/win_ui/main_win.cpp"
     )

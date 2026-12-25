@@ -7,6 +7,8 @@
 #include "../../mac_mirror_viewer/core_client/rfb_key_queue.h"
 #include "../../mac_mirror_viewer/core_client/rfb_transport.h"
 #include "../../mac_mirror_viewer/core_client/text_helper_client.h"
+#include "../../mac_mirror_viewer/core_client/audio_protocol.h"
+#include "../../mac_mirror_viewer/core_client/audio_client.h"
 #include "../../mac_mirror_viewer/win_ui/cli_options.h"
 #include "../../mac_mirror_viewer/win_ui/clipboard_text.h"
 #include "../../mac_mirror_viewer/win_ui/keymap_win32.h"
@@ -3538,6 +3540,284 @@ void TestWarpPipeline() {
 }
 #endif
 
+void TestAudioProtocolResamplerAndCli() {
+    using namespace mac_mirror::audio_proto;
+
+    // 1. Handshake & packet header framing
+    Handshake hs_in{};
+    hs_in.flags = kFlagSpeaker | kFlagMic | kFlagAdpcm;
+    hs_in.mic_channels = 1;
+    hs_in.spk_channels = 2;
+    uint8_t raw_hs[kHandshakeSize] = {};
+    EncodeHandshake(hs_in, raw_hs);
+    Handshake hs_out{};
+    CHECK_TRUE(DecodeHandshake(raw_hs, &hs_out));
+    CHECK_EQ(hs_out.flags, hs_in.flags);
+    CHECK_EQ(hs_out.mic_channels, 1);
+    CHECK_EQ(hs_out.spk_channels, 2);
+    raw_hs[0] = 'X';
+    CHECK_TRUE(!DecodeHandshake(raw_hs, &hs_out));
+
+    PacketHeader hdr_in{};
+    hdr_in.type = PacketType::MicAdpcm;
+    hdr_in.flags = 0;
+    hdr_in.payload_len = 486;
+    hdr_in.seq = 0x12345678u;
+    uint8_t raw_hdr[kPacketHeaderSize] = {};
+    EncodePacketHeader(hdr_in, raw_hdr);
+    PacketHeader hdr_out{};
+    CHECK_TRUE(DecodePacketHeader(raw_hdr, &hdr_out));
+    CHECK_TRUE(hdr_out.type == PacketType::MicAdpcm);
+    CHECK_EQ(hdr_out.payload_len, 486);
+    CHECK_EQ(hdr_out.seq, 0x12345678u);
+    raw_hdr[0] = 0x99;
+    CHECK_TRUE(!DecodePacketHeader(raw_hdr, &hdr_out));
+
+    // 2. IMA ADPCM 4:1 codec round-trip (mono & stereo + odd frame count)
+    for (uint8_t ch : {uint8_t{1}, uint8_t{2}}) {
+        for (size_t frames : {size_t{960}, size_t{959}}) {
+            std::vector<int16_t> pcm(frames * ch);
+            for (size_t i = 0; i < frames; ++i) {
+                const double s0 = std::sin(static_cast<double>(i) * 2.0 * 3.14159265358979 * 440.0 / 48000.0) * 18000.0;
+                pcm[i * ch] = static_cast<int16_t>(s0);
+                if (ch == 2) {
+                    const double s1 = std::sin(static_cast<double>(i) * 2.0 * 3.14159265358979 * 880.0 / 48000.0) * 12000.0;
+                    pcm[i * ch + 1] = static_cast<int16_t>(s1);
+                }
+            }
+            ImaAdpcmState enc_state;
+            std::vector<uint8_t> encoded;
+            CHECK_TRUE(EncodeImaAdpcm(pcm.data(), frames, ch, &enc_state, &encoded));
+            // Verify ~4:1 compression ratio
+            CHECK_TRUE(encoded.size() * 3 < pcm.size() * sizeof(int16_t));
+
+            std::vector<int16_t> decoded;
+            CHECK_TRUE(DecodeImaAdpcm(encoded.data(), encoded.size(), ch, &decoded));
+            CHECK_EQ(decoded.size(), pcm.size());
+            double sig_p = 0.0, err_p = 0.0;
+            for (size_t i = 0; i < pcm.size(); ++i) {
+                const double s = static_cast<double>(pcm[i]);
+                const double e = static_cast<double>(pcm[i]) - static_cast<double>(decoded[i]);
+                sig_p += s * s;
+                err_p += e * e;
+            }
+            const double snr_db = 10.0 * std::log10(sig_p / std::max(1.0, err_p));
+            CHECK_TRUE(snr_db > 28.0);
+        }
+    }
+
+    // 3. Silence detector & resampler
+    std::vector<int16_t> zeros(960, 0);
+    CHECK_TRUE(IsSilentPcm16(zeros.data(), zeros.size(), 12));
+    zeros[400] = 500;
+    CHECK_TRUE(!IsSilentPcm16(zeros.data(), zeros.size(), 12));
+
+    std::vector<float> src_44k(441 * 2, 0.5f);  // 10 ms at 44.1 kHz stereo
+    std::vector<int16_t> out_48k;
+    ConvertFloatToMono48kPcm16(src_44k.data(), 441, 44100, 2, &out_48k);
+    CHECK_EQ(out_48k.size(), 480u);
+    CHECK_TRUE(out_48k[240] > 15000 && out_48k[240] < 17000);
+
+    std::vector<int16_t> stereo_48k(480 * 2, 16384);
+    std::vector<float> out_44k_float;
+    ConvertStereo48kPcm16ToFloat(stereo_48k.data(), 480, 44100, 2, &out_44k_float);
+    CHECK_EQ(out_44k_float.size(), 441u * 2u);
+    CHECK_TRUE(std::fabs(out_44k_float[100] - 0.5f) < 0.05f);
+
+    // 4. Bounded AudioJitterBuffer: priming, drift catch-up, and smooth underrun fade-out
+    AudioJitterBuffer jb(2, 14400, 5760, 1920);
+    std::vector<int16_t> chunk_1000(1000 * 2, 12000);
+    jb.Push(chunk_1000.data(), 1000);
+    std::vector<int16_t> pop_buf(500 * 2, 999);
+    // Below priming target (1920), returns silence cleanly
+    CHECK_EQ(jb.Pop(pop_buf.data(), 500), 0u);
+    CHECK_EQ(pop_buf[0], 0);
+    // Push 7000 more frames (> 5760 max_latency) -> catches up to target (1920)
+    std::vector<int16_t> chunk_7000(7000 * 2, 16000);
+    jb.Push(chunk_7000.data(), 7000);
+    CHECK_EQ(jb.QueuedFrames(), 1920u);
+    // Pop more than queued -> gets 1920 real frames + smooth fade-out to zero
+    std::vector<int16_t> pop_big(2000 * 2, 0);
+    CHECK_EQ(jb.Pop(pop_big.data(), 2000), 1920u);
+    CHECK_EQ(pop_big[0], 16000);
+    CHECK_TRUE(pop_big[1920 * 2] > 0 && pop_big[1920 * 2] < 16000);  // smooth fade
+    CHECK_EQ(pop_big[1999 * 2], 0);
+
+    // 5. CLI & UiPrefs round-trip for audio options
+    mac_mirror::AppOptions opts;
+    CHECK_TRUE(mac_mirror::ParseCommandLineArgs(
+        {"--audio-port", "5912", "--no-speaker", "--no-mic"}, &opts));
+    CHECK_EQ(opts.audio_port, 5912);
+    CHECK_TRUE(opts.audio_enabled);
+    CHECK_TRUE(!opts.prefs.speaker_enabled);
+    CHECK_TRUE(!opts.prefs.mic_enabled);
+
+    const std::string prefs_json = mac_mirror::SerializeUiPrefsJson(opts.prefs);
+    mac_mirror::UiPrefs parsed_prefs;
+    CHECK_TRUE(mac_mirror::ParseUiPrefsJson(prefs_json, &parsed_prefs));
+    CHECK_TRUE(!parsed_prefs.speaker_enabled);
+    CHECK_TRUE(!parsed_prefs.mic_enabled);
+
+    mac_mirror::AppOptions no_audio_opts;
+    CHECK_TRUE(mac_mirror::ParseCommandLineArgs({"--no-audio"}, &no_audio_opts));
+    CHECK_TRUE(!no_audio_opts.audio_enabled);
+}
+
+#ifndef _WIN32
+void TestAudioClientLoopback() {
+    using namespace mac_mirror::audio_proto;
+
+    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK_TRUE(lfd >= 0);
+    int one = 1;
+    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK_EQ(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+    socklen_t alen = sizeof(addr);
+    CHECK_EQ(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen), 0);
+    const uint16_t port = ntohs(addr.sin_port);
+    CHECK_EQ(::listen(lfd, 2), 0);
+
+    std::atomic<bool> got_mic_adpcm{false};
+    std::atomic<bool> got_mute_ctrl{false};
+    std::atomic<int> decoded_mic_peak{0};
+
+    std::thread server_thread([&]() {
+        int cfd = ::accept(lfd, nullptr, nullptr);
+        if (cfd < 0) return;
+
+        auto read_exact = [&](uint8_t* dst, size_t n) -> bool {
+            size_t got = 0;
+            while (got < n) {
+                ssize_t r = ::recv(cfd, dst + got, n - got, 0);
+                if (r <= 0) return false;
+                got += static_cast<size_t>(r);
+            }
+            return true;
+        };
+        auto send_all = [&](const uint8_t* src, size_t n) -> bool {
+            size_t sent = 0;
+            while (sent < n) {
+                ssize_t w = ::send(cfd, src + sent, n - sent, 0);
+                if (w <= 0) return false;
+                sent += static_cast<size_t>(w);
+            }
+            return true;
+        };
+
+        uint8_t hs_raw[kHandshakeSize] = {};
+        Handshake cli_hs{};
+        if (!read_exact(hs_raw, sizeof(hs_raw)) || !DecodeHandshake(hs_raw, &cli_hs)) {
+            ::close(cfd);
+            return;
+        }
+        Handshake ack{};
+        ack.flags = kFlagSpeaker | kFlagMic | kFlagAdpcm;
+        uint8_t ack_raw[kHandshakeSize] = {};
+        EncodeHandshake(ack, ack_raw);
+        if (!send_all(ack_raw, sizeof(ack_raw))) {
+            ::close(cfd);
+            return;
+        }
+
+        // Send control packet advertising mic_demand + drivers ready
+        uint8_t ctrl_pkt[kPacketHeaderSize + 1] = {};
+        PacketHeader chdr{PacketType::Control, 0, 1, 1};
+        EncodePacketHeader(chdr, ctrl_pkt);
+        ctrl_pkt[kPacketHeaderSize] = kServerFlagMicDemand | kServerFlagMicDrvReady | kServerFlagSpkDrvReady;
+        send_all(ctrl_pkt, sizeof(ctrl_pkt));
+
+        // Send 3 stereo 20ms speaker ADPCM packets (2880 frames > 1920 prime depth)
+        ImaAdpcmState spk_state;
+        std::vector<int16_t> spk_pcm(kFrameChunk20Ms * 2, 10000);
+        for (uint32_t seq = 2; seq <= 4; ++seq) {
+            std::vector<uint8_t> enc;
+            EncodeImaAdpcm(spk_pcm.data(), kFrameChunk20Ms, 2, &spk_state, &enc);
+            PacketHeader shdr{PacketType::SpeakerAdpcm, 0, static_cast<uint16_t>(enc.size()), seq};
+            uint8_t shdr_raw[kPacketHeaderSize];
+            EncodePacketHeader(shdr, shdr_raw);
+            send_all(shdr_raw, sizeof(shdr_raw));
+            send_all(enc.data(), enc.size());
+        }
+
+        // Read mic ADPCM & control packets from AudioClient
+        for (int iter = 0; iter < 8; ++iter) {
+            uint8_t rhdr_raw[kPacketHeaderSize] = {};
+            if (!read_exact(rhdr_raw, sizeof(rhdr_raw))) break;
+            PacketHeader rhdr{};
+            if (!DecodePacketHeader(rhdr_raw, &rhdr)) break;
+            std::vector<uint8_t> pay(rhdr.payload_len);
+            if (rhdr.payload_len > 0 && !read_exact(pay.data(), pay.size())) break;
+
+            if (rhdr.type == PacketType::MicAdpcm) {
+                std::vector<int16_t> dec;
+                if (DecodeImaAdpcm(pay.data(), pay.size(), 1, &dec) && dec.size() == kFrameChunk20Ms) {
+                    int peak = 0;
+                    for (int16_t s : dec) peak = std::max(peak, std::abs(static_cast<int>(s)));
+                    decoded_mic_peak.store(peak);
+                    got_mic_adpcm.store(true);
+                }
+            } else if (rhdr.type == PacketType::Control && !pay.empty()) {
+                if ((pay[0] & kFlagMic) == 0) {
+                    got_mute_ctrl.store(true);
+                    break;
+                }
+            }
+        }
+        ::close(cfd);
+    });
+
+    mac_mirror::AudioClient client;
+    client.Start("127.0.0.1", port, "");
+
+    // Wait for handshake + mic_demand
+    for (int i = 0; i < 60; ++i) {
+        if (client.ShouldCaptureMic()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK_TRUE(client.IsConnected());
+    CHECK_TRUE(client.ShouldCaptureMic());
+
+    // Push a 20ms mono sine wave into mic sender
+    std::vector<int16_t> mic_pcm(kFrameChunk20Ms);
+    for (size_t i = 0; i < kFrameChunk20Ms; ++i) {
+        mic_pcm[i] = static_cast<int16_t>(
+            std::sin(static_cast<double>(i) * 2.0 * 3.14159265 * 500.0 / 48000.0) * 14000.0);
+    }
+    CHECK_TRUE(client.SendMicPcm16(mic_pcm.data(), mic_pcm.size(), true));
+
+    // Pop decoded speaker audio sent by server
+    std::vector<int16_t> spk_out(960 * 2, 0);
+    size_t popped = 0;
+    for (int i = 0; i < 50; ++i) {
+        popped = client.PopSpeakerPcm16(spk_out.data(), 960);
+        if (popped > 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK_EQ(popped, 960u);
+    CHECK_TRUE(spk_out[100] > 8000);
+
+    // Toggle mic off -> sends Control packet to server & disables ShouldCaptureMic
+    client.SetMicEnabled(false);
+    CHECK_TRUE(!client.ShouldCaptureMic());
+
+    for (int i = 0; i < 50; ++i) {
+        if (got_mic_adpcm.load() && got_mute_ctrl.load()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK_TRUE(got_mic_adpcm.load());
+    CHECK_TRUE(decoded_mic_peak.load() > 10000);
+    CHECK_TRUE(got_mute_ctrl.load());
+
+    client.Stop();
+    ::close(lfd);
+    if (server_thread.joinable()) server_thread.join();
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -3579,9 +3859,15 @@ int main() {
     std::cout << "[test_rfb_core] Running Multi-Display JSON parsing & Framebuffer Crop tests...\n";
     TestMultiDisplayParsingAndCrop();
 
+    std::cout << "[test_rfb_core] Running Bidirectional Audio protocol, ADPCM, Resampler & CLI tests...\n";
+    TestAudioProtocolResamplerAndCli();
+
 #ifndef _WIN32
     std::cout << "[test_rfb_core] Running end-to-end RFB 003.889 + SOCKS5 session test...\n";
     TestEndToEndRfbSessionOverSocks5();
+
+    std::cout << "[test_rfb_core] Running Bidirectional AudioClient loopback integration test...\n";
+    TestAudioClientLoopback();
 #endif
 
     if (g_failures > 0) {

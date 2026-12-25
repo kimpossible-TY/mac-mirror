@@ -30,6 +30,7 @@ Mirror your Mac onto any locked-down or shared Windows PC (lab, campus, office, 
 - **Seamless In-Place Magic Text Overlay (0ms Local Predictive Typing)**
   Detects active text fields via a hybrid **macOS Accessibility helper (`mac-mirror-helper`) + automatic client-side fallback** (RFB I-beam cursor + blinking caret pixel detector), samples the exact pre-typing input background/text colors and mid-sentence right-side pixels, and renders English + full Korean 2-bulsik (두벌식) typing locally at **0ms** while a **FIFO paced keystroke queue** eliminates out-of-order `BackSpace` drops on `screensharingd` and locally cancels unsent typos before they hit the wire. Automatically suppresses itself in password / `AXSecureTextField` / `IsSecureEventInputEnabled` prompts.
 - **Native macOS UX on Windows**
+  - **Bidirectional Audio (Windows Mic ↔ Mac Virtual Mic + Mac Speaker → Windows)**: built-in Windows WASAPI engine (zero external DLLs) paired with a dedicated sandbox-safe macOS CoreAudio HAL driver (`MacMirrorAudio.driver`) and 4:1 IMA ADPCM streaming over TCP/SOCKS5 (port `5902`). Windows only captures your microphone on demand when a Mac app is actively listening to `Mac Mirror Microphone`, and `mac-mirror-helper` automatically switches/restores macOS default audio devices on connect/disconnect.
   - **0ms Local Vector macOS Cursor**: Direct2D retina-sharp pointer rendered at full local frame rate with configurable scale (`1.0x–4.0x`).
   - **Bidirectional UTF-8 Clipboard Sync**: seamless copy/paste between Windows and macOS (`ClientCutText` / `ServerCutText`).
   - **Smart Keyboard Remapping**: automatic `Ctrl ↔ Cmd` swapping (`Ctrl+C/V/X/Z/A/S` act as `⌘C/V/X/Z/A/S`), plus Korean **Hangul / Right-Alt** language switching.
@@ -91,6 +92,11 @@ Download `install.ps1` locally to pass parameters:
    ./mac_mirror_helper/mac-mirror-helper --prompt-permission
    ```
    Grant Accessibility permission once when prompted. The helper listens on TCP port `5901` (Tailscale/LAN/localhost by default). Its context messages contain display and text geometry, font and input metadata, secure-field status, and temporary numbers for the foreground app and window along with its bounds. The numbers are zero in secure fields. Context messages omit app names, process IDs, document titles and typed text. Clipboard sync uses separate messages. Without the helper, the viewer uses client-side I-beam and blinking caret detection.
+5. *(Optional — Bidirectional Microphone & System Audio)* Install the dedicated CoreAudio virtual audio driver once on your Mac:
+   ```bash
+   ./mac_mirror_audio_driver/install.sh
+   ```
+   This builds and installs `/Library/Audio/Plug-Ins/HAL/MacMirrorAudio.driver` (`Mac Mirror Microphone` + `Mac Mirror Speaker`) and restarts `coreaudiod`. When `mac-mirror-helper` is running (listening for audio on TCP port `5902`), it automatically routes Mac system audio to Windows and forwards your Windows microphone whenever any Mac app (Zoom, Discord, Chrome, Dictation, Voice Memos, etc.) records from `Mac Mirror Microphone`, then restores your original macOS default audio devices on disconnect. Pass `--no-auto-switch-audio` to `mac-mirror-helper` to manage macOS Sound settings manually, or run `./mac_mirror_audio_driver/uninstall.sh` to remove the driver.
 
 ### Persistent learning and storage
 
@@ -111,6 +117,16 @@ exclude screen images, text, URLs, paths, window titles and app names.
 App-specific pseudonyms and their order still reveal activity patterns.
 Export a recovery key to a separate safe location before relying on the
 backup. See the [Korean setup, recovery and Colab guide](tools/learning/README.md).
+
+For optional automatic on-device retraining, enable learning and backup,
+then run `bash tools/learning/install_local.sh` with uv installed. The Mac
+checks for new transitions every five minutes. A new installation uses CPU
+by default. On Apple Silicon, `bash tools/learning/install_local.sh --backend mlx`
+selects the MLX GPU implementation with CPU recovery. You can also select
+`--backend mps` or `--backend cpu`. Reinstalling without a flag keeps the choice.
+It compares a GRU and a Transformer against the online and active predictors,
+then hands off encrypted rules through the local backup folder. No Colab
+session is needed. See the [local training guide](tools/learning/README.md).
 
 ### Personalized app switching
 
@@ -200,6 +216,8 @@ ambiguous bursts and helper-reported secure fields restrict prediction.
 | `--predictive-switch <auto\|off>` | Preview a confirmed app window from the in-memory cache (default `auto`) or disable caching and learning (`off`). |
 | `--predictive-scroll <auto\|off>` | Learn vertical motion in memory (default `auto`) or use the original glide (`off`). |
 | `--windowed` | Start in windowed mode instead of borderless fullscreen. |
+| `--no-audio` / `--audio-port <port>` | Disable bidirectional audio or override the Mac audio TCP port (default: `5902`). |
+| `--no-speaker` / `--no-mic` | Start with Mac speaker playback or Windows microphone forwarding muted. |
 | `--force-tigervnc` | Use local TCP forwarder (`127.0.0.1:15900`) + TigerVNC fallback. |
 | `--status` | Show Tailscale, resolved Mac peer, tunnel, and viewer status. |
 | `--stop [--logout]` | Stop viewer, tunnel, and `tailscaled` (and optionally log out + delete state). |
@@ -223,6 +241,8 @@ If launched without `--host`, the viewer opens its Login Modal with the target h
 | `Ctrl + Alt + G` | Cycle Frame Generation mode (`Neural → Flow → Off`) |
 | `Ctrl + Alt + T` | Toggle seamless Magic Text Overlay (`Magic+` / `Magic` / `Magic:Off`) |
 | `Ctrl + Alt + Space` | Toggle floating HUD bar |
+| `Ctrl + Alt + A` | Toggle Mac speaker playback on Windows (`스피커` / `음소거`) |
+| `Ctrl + Alt + M` | Toggle Windows microphone forwarding to Mac (`마이크` / `마이크 끔`) |
 | `Ctrl + Alt + K` | Toggle `Ctrl ↔ Cmd` key swap |
 | `Ctrl + Alt + F` | Toggle borderless fullscreen / windowed mode |
 | `Ctrl + Alt + =` / `Ctrl + Alt + -` | Increase / decrease local vector cursor scale |

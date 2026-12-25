@@ -22,6 +22,8 @@
 #include "magic_text_overlay.h"
 #include "rfb_session.h"
 #include "scroll_smoother.h"
+#include "wasapi_audio.h"
+#include "../core_client/audio_client.h"
 #include "../core_client/text_helper_client.h"
 
 namespace mac_mirror {
@@ -58,6 +60,8 @@ private:
     void RecomputeActiveDisplayCrop(uint32_t fb_w, uint32_t fb_h);
     void ToggleMagicTyping();
     void ToggleSwapCtrlCmd();
+    void ToggleSpeaker();
+    void ToggleMic();
     void PersistUiPrefs();
 
     bool SyncLocalClipboardToRemote(bool force);
@@ -76,6 +80,7 @@ private:
     void PasteClipboardIntoModalField();
 
     bool MapClientToRemote(float client_x, float client_y, uint16_t* out_x, uint16_t* out_y) const;
+    bool IsPointOverHud(float x, float y) const noexcept;
     void HandleRemoteMouseMove(float x, float y);
     void HandleRemoteMouseButton(float x, float y, uint8_t button_bit, bool down);
     void HandleRemoteMouseWheel(float x, float y, int delta, bool horizontal);
@@ -108,6 +113,10 @@ private:
     MagicTextOverlayEngine magic_overlay_;
     bool last_helper_connected_ = false;
     uint64_t last_learning_lease_ = 0;
+
+    // Bidirectional audio client (port 5902) + Windows WASAPI capture/render engine
+    AudioClient audio_client_;
+    WasapiAudioEngine wasapi_audio_;
 
     // Main-display crop state (populated by mac-mirror-helper when Mac has multiple displays)
     RemoteTextContext last_display_ctx_{};
@@ -153,6 +162,7 @@ private:
     bool hud_wanted_ = false;
     bool hud_pinned_by_hotkey_ = false;
     bool hud_pointer_entered_ = false;
+    bool hud_settings_open_ = false;
     float hud_reveal_ = 0.0f;
     uint64_t hud_last_active_ms_ = 0;
     uint64_t hud_peek_duration_ms_ = 1200;

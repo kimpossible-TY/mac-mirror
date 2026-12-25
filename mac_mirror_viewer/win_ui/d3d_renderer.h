@@ -93,6 +93,7 @@ struct RenderUiState {
 
     // Auto-hide Floating Pill HUD (0.0 = hidden, 1.0 = fully visible)
     float hud_reveal = 0.0f;
+    bool hud_settings_open = false;
     bool dragging_cursor_slider = false;
     bool dragging_scroll_slider = false;
 
@@ -101,6 +102,14 @@ struct RenderUiState {
     bool magic_helper_connected = false;
     bool magic_helper_ax_trusted = false;
     MagicOverlayRenderState magic_overlay;
+
+    // Bidirectional Audio state (Mac speaker -> Windows, Windows mic -> Mac virtual mic)
+    bool audio_connected = false;
+    bool audio_driver_mic_ready = false;
+    bool audio_driver_speaker_ready = false;
+    bool speaker_enabled = true;
+    bool mic_enabled = true;
+    bool mic_capturing = false;
 
     // Main display crop in remote framebuffer pixel coordinates when Mac has multiple displays.
     // Empty (w == 0 || h == 0) renders the full framebuffer.
@@ -120,11 +129,15 @@ struct UiHitRegions {
     RectF modal_exit_button;
 
     RectF hud_pill;
+    RectF hud_settings_button;
+    RectF hud_settings_popover;
     RectF hud_slider_track;
     RectF hud_slider_hit_box;
     RectF hud_scroll_slider_track;
     RectF hud_scroll_slider_hit_box;
     RectF hud_quality_button;
+    RectF hud_speaker_button;
+    RectF hud_mic_button;
     RectF hud_framegen_button;
     RectF hud_magic_button;
     RectF hud_keymap_button;

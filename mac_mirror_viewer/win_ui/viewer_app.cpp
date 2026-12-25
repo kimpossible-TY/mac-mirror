@@ -88,6 +88,8 @@ ViewerApp::ViewerApp(AppOptions options) : options_(std::move(options)) {
     }
     key_mapper_.SetSwapCtrlCmd(options_.prefs.swap_ctrl_cmd);
     magic_overlay_.SetEnabled(options_.prefs.magic_typing);
+    audio_client_.SetSpeakerEnabled(options_.audio_enabled && options_.prefs.speaker_enabled);
+    audio_client_.SetMicEnabled(options_.audio_enabled && options_.prefs.mic_enabled);
     if (options_.show_hud) {
         hud_wanted_ = true;
         hud_pinned_by_hotkey_ = true;
@@ -449,6 +451,32 @@ void ViewerApp::ToggleSwapCtrlCmd() {
     needs_render_ = true;
 }
 
+void ViewerApp::ToggleSpeaker() {
+    options_.prefs.speaker_enabled = !options_.prefs.speaker_enabled;
+    audio_client_.SetSpeakerEnabled(options_.audio_enabled && options_.prefs.speaker_enabled);
+    PersistUiPrefs();
+
+    if (!show_modal_) {
+        hud_wanted_ = true;
+        hud_last_active_ms_ = NowMs();
+        hud_peek_duration_ms_ = 1500;
+    }
+    needs_render_ = true;
+}
+
+void ViewerApp::ToggleMic() {
+    options_.prefs.mic_enabled = !options_.prefs.mic_enabled;
+    audio_client_.SetMicEnabled(options_.audio_enabled && options_.prefs.mic_enabled);
+    PersistUiPrefs();
+
+    if (!show_modal_) {
+        hud_wanted_ = true;
+        hud_last_active_ms_ = NowMs();
+        hud_peek_duration_ms_ = 1500;
+    }
+    needs_render_ = true;
+}
+
 void ViewerApp::PersistUiPrefs() {
     SaveUiPrefsToDisk(options_.prefs);
 }
@@ -642,11 +670,14 @@ void ViewerApp::CancelPendingAuth() {
 
 void ViewerApp::StopSession() {
     app_chooser_open_ = false;
+    hud_settings_open_ = false;
     renderer_.ResetScrollAnimation();
     renderer_.ResetAppSwitch();
     wheel_accum_v_.Reset();
     wheel_accum_h_.Reset();
     CancelPendingAuth();
+    wasapi_audio_.Stop();
+    audio_client_.Stop();
     helper_client_.SetClipboardCallback(nullptr);
     helper_client_.Stop();
     magic_overlay_.Dismiss();
@@ -1015,9 +1046,16 @@ bool ViewerApp::MapClientToRemote(float client_x,
     return true;
 }
 
+bool ViewerApp::IsPointOverHud(float x, float y) const noexcept {
+    if (hud_reveal_ <= 0.25f) return false;
+    if (hit_regions_.hud_pill.contains(x, y)) return true;
+    if (hud_settings_open_ && hit_regions_.hud_settings_popover.contains(x, y)) return true;
+    return false;
+}
+
 void ViewerApp::HandleRemoteMouseMove(float x, float y) {
     if (!session_ || show_modal_) return;
-    if (hud_reveal_ > 0.25f && hit_regions_.hud_pill.contains(x, y)) {
+    if (IsPointOverHud(x, y)) {
         return;
     }
     uint16_t rx = 0, ry = 0;
@@ -1066,7 +1104,7 @@ void ViewerApp::HandleRemoteMouseButton(float x, float y, uint8_t button_bit, bo
 void ViewerApp::HandleRemoteMouseWheel(float x, float y, int delta, bool horizontal) {
     if (renderer_.CancelAppSwitch()) needs_render_ = true;
     if (!session_ || show_modal_) return;
-    if (hud_reveal_ > 0.25f && hit_regions_.hud_pill.contains(x, y)) return;
+    if (IsPointOverHud(x, y)) return;
 
     renderer_.NotifyUserInteraction();
     if (magic_overlay_.active()) {
@@ -1210,6 +1248,7 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
 
         case WM_KILLFOCUS: {
             app_chooser_open_ = false;
+            hud_settings_open_ = false;
             renderer_.ResetAppSwitch();
             renderer_.CancelScrollPrediction();
             remote_button_mask_ = 0;
@@ -1240,6 +1279,7 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
         }
 
         case kWmAppAuthPrompt: {
+            hud_settings_open_ = false;
             renderer_.ResetScrollAnimation();
             renderer_.ResetAppSwitch();
             modal_auth_kind_ = static_cast<AuthKind>(wparam);
@@ -1284,7 +1324,17 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
                 if (options_.helper_enabled && !active_config_.host.empty() && options_.helper_port > 0) {
                     helper_client_.Start(active_config_.host, options_.helper_port, active_config_.socks5_proxy);
                 }
+                // Start bidirectional audio stream (Mac speaker -> Windows, Windows mic -> Mac virtual mic).
+                if (options_.audio_enabled && !active_config_.host.empty() && options_.audio_port > 0) {
+                    audio_client_.SetSpeakerEnabled(options_.prefs.speaker_enabled);
+                    audio_client_.SetMicEnabled(options_.prefs.mic_enabled);
+                    audio_client_.Start(active_config_.host, options_.audio_port, active_config_.socks5_proxy);
+                    wasapi_audio_.Start(&audio_client_);
+                }
             } else if (is_err || st == SessionState::Error) {
+                hud_settings_open_ = false;
+                wasapi_audio_.Stop();
+                audio_client_.Stop();
                 renderer_.ResetScrollAnimation();
                 renderer_.ResetAppSwitch();
                 show_modal_ = true;
@@ -1335,7 +1385,9 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
                     hud_pointer_entered_ = true;
                     hud_last_active_ms_ = NowMs();
                     hud_peek_duration_ms_ = 1200;
-                } else if (hud_wanted_ && hit_regions_.hud_pill.contains(mx, my)) {
+                } else if (hud_wanted_ &&
+                           (hit_regions_.hud_pill.contains(mx, my) ||
+                            (hud_settings_open_ && hit_regions_.hud_settings_popover.contains(mx, my)))) {
                     hud_pointer_entered_ = true;
                     hud_last_active_ms_ = NowMs();
                     hud_peek_duration_ms_ = 1200;
@@ -1384,30 +1436,43 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
                 return 0;
             }
 
-            if (hud_reveal_ > 0.25f && hit_regions_.hud_pill.contains(mx, my)) {
+            if (IsPointOverHud(mx, my)) {
                 hud_last_active_ms_ = NowMs();
                 hud_pointer_entered_ = true;
-                if (hit_regions_.hud_slider_hit_box.contains(mx, my)) {
+                if (hit_regions_.hud_settings_button.contains(mx, my)) {
+                    hud_settings_open_ = !hud_settings_open_;
+                    hud_wanted_ = true;
+                } else if (hud_settings_open_ && hit_regions_.hud_slider_hit_box.contains(mx, my)) {
                     dragging_slider_ = true;
                     SetCapture(hwnd_);
                     SetCursorScaleFromSliderX(mx);
-                } else if (hit_regions_.hud_scroll_slider_hit_box.contains(mx, my)) {
+                } else if (hud_settings_open_ && hit_regions_.hud_scroll_slider_hit_box.contains(mx, my)) {
                     dragging_scroll_slider_ = true;
                     SetCapture(hwnd_);
                     SetScrollSpeedFromSliderX(mx);
-                } else if (hit_regions_.hud_quality_button.contains(mx, my)) {
+                } else if (hud_settings_open_ && hit_regions_.hud_quality_button.contains(mx, my)) {
                     CycleQualityMode();
+                } else if (hit_regions_.hud_speaker_button.contains(mx, my)) {
+                    ToggleSpeaker();
+                } else if (hit_regions_.hud_mic_button.contains(mx, my)) {
+                    ToggleMic();
                 } else if (hit_regions_.hud_framegen_button.contains(mx, my)) {
                     CycleFrameGenMode();
                 } else if (hit_regions_.hud_magic_button.contains(mx, my)) {
                     ToggleMagicTyping();
-                } else if (hit_regions_.hud_keymap_button.contains(mx, my)) {
+                } else if (hud_settings_open_ && hit_regions_.hud_keymap_button.contains(mx, my)) {
                     ToggleSwapCtrlCmd();
                 } else if (hit_regions_.hud_window_button.contains(mx, my)) {
                     ToggleFullscreen();
                 } else if (hit_regions_.hud_exit_button.contains(mx, my)) {
                     DestroyWindow(hwnd_);
                 }
+                return 0;
+            }
+            if (hud_settings_open_) {
+                hud_settings_open_ = false;
+                hud_last_active_ms_ = NowMs();
+                needs_render_ = true;
                 return 0;
             }
 
@@ -1441,7 +1506,12 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
             if (!show_modal_) {
                 const float mx = static_cast<float>(GET_X_LPARAM(lparam));
                 const float my = static_cast<float>(GET_Y_LPARAM(lparam));
-                if (!(hud_reveal_ > 0.25f && hit_regions_.hud_pill.contains(mx, my))) {
+                if (hud_settings_open_ && !IsPointOverHud(mx, my)) {
+                    hud_settings_open_ = false;
+                    needs_render_ = true;
+                    return 0;
+                }
+                if (!IsPointOverHud(mx, my)) {
                     key_mapper_.CancelPendingTap();
                     SetCapture(hwnd_);
                     HandleRemoteMouseButton(mx, my, rfb_button::kRight, true);
@@ -1463,7 +1533,7 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
             if (!show_modal_) {
                 const float mx = static_cast<float>(GET_X_LPARAM(lparam));
                 const float my = static_cast<float>(GET_Y_LPARAM(lparam));
-                if (!(hud_reveal_ > 0.25f && hit_regions_.hud_pill.contains(mx, my))) {
+                if (!IsPointOverHud(mx, my)) {
                     key_mapper_.CancelPendingTap();
                     SetCapture(hwnd_);
                     HandleRemoteMouseButton(mx, my, rfb_button::kMiddle, true);
@@ -1512,6 +1582,7 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
                     if (session_) key_mapper_.ReleaseAll(session_.get());
                     if (!show_modal_) {
                         hud_wanted_ = !hud_wanted_;
+                        if (!hud_wanted_) hud_settings_open_ = false;
                         hud_pinned_by_hotkey_ = hud_wanted_;
                         hud_pointer_entered_ = false;
                         hud_last_active_ms_ = NowMs();
@@ -1536,6 +1607,16 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
                 if (wparam == 'T') {
                     if (session_) key_mapper_.ReleaseAll(session_.get());
                     ToggleMagicTyping();
+                    return 0;
+                }
+                if (wparam == 'A') {
+                    if (session_) key_mapper_.ReleaseAll(session_.get());
+                    ToggleSpeaker();
+                    return 0;
+                }
+                if (wparam == 'M') {
+                    if (session_) key_mapper_.ReleaseAll(session_.get());
+                    ToggleMic();
                     return 0;
                 }
                 if (wparam == VK_OEM_PLUS || wparam == VK_ADD || wparam == '=' || wparam == '+') {
@@ -1602,6 +1683,13 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
                     }
                     return 0;
                 }
+                return 0;
+            }
+
+            if (!show_modal_ && hud_settings_open_ && wparam == VK_ESCAPE) {
+                hud_settings_open_ = false;
+                hud_last_active_ms_ = NowMs();
+                needs_render_ = true;
                 return 0;
             }
 
@@ -1824,8 +1912,8 @@ void ViewerApp::UpdateAnimationsAndTimers(uint64_t now_ms) {
         }
     }
 
-    // Auto-hide Floating Pill HUD (~1.2s after pointer leaves HUD)
-    if (!show_modal_ && hud_wanted_ && !dragging_slider_ && !dragging_scroll_slider_) {
+    // Auto-hide Floating Pill HUD (~1.2s after pointer leaves HUD; paused while settings popover is open)
+    if (!show_modal_ && hud_wanted_ && !dragging_slider_ && !dragging_scroll_slider_ && !hud_settings_open_) {
         const bool hovering_hud = (mouse_y_ <= 8.0f * dpi_scale_) ||
                                   hit_regions_.hud_pill.contains(mouse_x_, mouse_y_);
         if (hovering_hud) {
@@ -1861,9 +1949,12 @@ void ViewerApp::UpdateAnimationsAndTimers(uint64_t now_ms) {
         needs_render_ = true;
     }
 
-    // Refresh HUD FPS/RTT telemetry every 250ms while HUD is visible, or blink modal/magic caret every 500ms.
+    // Refresh HUD diagnostics every 250ms while settings popover is open, 1000ms for slim status dot,
+    // or blink modal/magic caret every 500ms.
     const uint64_t refresh_period =
-        (show_modal_ || magic_overlay_.active()) ? 500u : ((hud_reveal_ > 0.01f) ? 250u : 0u);
+        (show_modal_ || magic_overlay_.active())
+            ? 500u
+            : ((hud_reveal_ > 0.01f) ? (hud_settings_open_ ? 250u : 1000u) : 0u);
     if (refresh_period > 0 && now_ms - last_stats_refresh_ms_ >= refresh_period) {
         last_stats_refresh_ms_ = now_ms;
         needs_render_ = true;
@@ -1919,12 +2010,20 @@ void ViewerApp::RenderNow() {
     ui.status_or_error_text = banner_text_;
     ui.is_error_banner = banner_is_error_;
     ui.hud_reveal = hud_reveal_;
+    ui.hud_settings_open = hud_settings_open_;
     ui.dragging_cursor_slider = dragging_slider_;
     ui.dragging_scroll_slider = dragging_scroll_slider_;
     ui.magic_typing_enabled = options_.prefs.magic_typing;
     ui.magic_helper_connected = magic_overlay_.helper_connected();
     ui.magic_helper_ax_trusted = magic_overlay_.helper_ax_trusted();
     ui.magic_overlay = magic_overlay_.BuildRenderState(now_ms);
+    const AudioClientStatus audio_st = audio_client_.GetStatus();
+    ui.audio_connected = audio_st.connected;
+    ui.audio_driver_mic_ready = audio_st.driver_mic_ready;
+    ui.audio_driver_speaker_ready = audio_st.driver_speaker_ready;
+    ui.speaker_enabled = options_.audio_enabled && options_.prefs.speaker_enabled;
+    ui.mic_enabled = options_.audio_enabled && options_.prefs.mic_enabled;
+    ui.mic_capturing = wasapi_audio_.IsMicCapturing();
     ui.display_crop = active_display_crop_;
 
     renderer_.RenderFrame(ui, &hit_regions_);
@@ -1947,7 +2046,7 @@ int ViewerApp::Run(HINSTANCE hinstance) {
     // Persist initial non-sensitive UI preferences if explicitly passed via CLI.
     if (options_.cursor_scale_set || options_.scroll_speed_set || options_.quality_set ||
         options_.frame_gen_set || options_.fullscreen_set || options_.swap_ctrl_cmd_set ||
-        options_.magic_typing_set) {
+        options_.magic_typing_set || options_.speaker_set || options_.mic_set) {
         PersistUiPrefs();
     }
 

@@ -894,6 +894,14 @@ def cmd_connect(args: argparse.Namespace) -> int:
             native_extra_args.extend(["--helper-port", str(args.helper_port)])
         if args.no_helper:
             native_extra_args.append("--no-helper")
+        if args.audio_port is not None:
+            native_extra_args.extend(["--audio-port", str(args.audio_port)])
+        if args.no_audio:
+            native_extra_args.append("--no-audio")
+        if args.no_speaker:
+            native_extra_args.append("--no-speaker")
+        if args.no_mic:
+            native_extra_args.append("--no-mic")
         if args.viewer_arg:
             native_extra_args.extend(args.viewer_arg)
         launch_mac_mirror_viewer(
@@ -1144,6 +1152,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-helper",
         action="store_true",
         help="Disable Mac Accessibility helper connection (client-only fallback detection).",
+    )
+    parser.add_argument(
+        "--audio-port",
+        type=int,
+        default=None,
+        help="Mac bidirectional audio TCP port for mac-mirror-viewer.exe (default: 5902).",
+    )
+    parser.add_argument(
+        "--no-audio",
+        action="store_true",
+        help="Disable bidirectional Mac speaker / Windows microphone audio streaming.",
+    )
+    parser.add_argument(
+        "--no-speaker",
+        action="store_true",
+        help="Start with Mac speaker playback muted on Windows.",
+    )
+    parser.add_argument(
+        "--no-mic",
+        action="store_true",
+        help="Start with Windows microphone forwarding muted.",
     )
     parser.add_argument(
         "--viewer-arg",
