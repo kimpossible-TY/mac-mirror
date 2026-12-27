@@ -1206,41 +1206,94 @@ void TestKeyMapClipboardAndCliOptions() {
     CHECK_EQ(han_down[3].keysym, rfb_keysym::kControlL);
     CHECK_TRUE(!han_down[3].down);
 
-    // Key-repeat and <120ms debounce are ignored
+    // Key-repeat and <160ms debounce are ignored
     CHECK_TRUE(km.ProcessKeyDown(win_vk::kHangul, 0xF2, false, true, false, no_mods, 0, 2050).empty());
     CHECK_TRUE(km.ProcessKeyDown(win_vk::kHangul, 0xF2, false, false, false, no_mods, 0, 2080).empty());
     CHECK_TRUE(km.ProcessKeyUp(win_vk::kHangul, 0xF2, false, false, no_mods, 0, 2090).empty());
 
-    // After 120ms debounce, Hangul toggles again
+    // After 160ms debounce, Hangul toggles again (including Shift/Alt rollover)
     auto han_again = km.ProcessKeyDown(win_vk::kHangul, 0xF2, false, false, false, no_mods, 0, 2200);
     CHECK_EQ(han_again.size(), static_cast<size_t>(4));
+    auto han_shift = km.ProcessKeyDown(win_vk::kHangul, 0xF2, false, false, false, shift_mods, 0, 2400);
+    CHECK_TRUE(km.last_key_down_toggled_lang());
+    CHECK_EQ(han_shift.size(), static_cast<size_t>(4));
+    auto han_alt = km.ProcessKeyDown(win_vk::kHangul, 0xF2, false, false, false, alt_mods, 0, 2600);
+    CHECK_TRUE(km.last_key_down_toggled_lang());
+    CHECK_EQ(han_alt.size(), static_cast<size_t>(4));
+    // Ctrl/Win + VK_HANGUL must not toggle
+    CHECK_TRUE(km.ProcessKeyDown(win_vk::kHangul, 0xF2, false, false, false, ctrl_mods, 0, 2800).empty());
+    CHECK_TRUE(km.ProcessKeyDown(win_vk::kHangul, 0xF2, false, false, false, win_mods, 0, 3000).empty());
+    // Once WM_KEYUP(kHangul) has been seen, held is_repeat=true is blocked even after debounce
+    CHECK_TRUE(km.ProcessKeyDown(win_vk::kHangul, 0xF2, false, true, false, no_mods, 0, 3300).empty());
+
+    // 3b. 103/106 keyboard omitting WM_KEYUP leaves lParam bit 30 (is_repeat=true) stuck:
+    // consecutive repeats (<160ms) are blocked, while a fresh tap (>=160ms) still toggles!
+    {
+        KeyMapEngine km106;
+        auto first = km106.ProcessKeyDown(win_vk::kHangul, 0xF2, false, false, false, no_mods, 0, 1000);
+        CHECK_TRUE(km106.last_key_down_toggled_lang());
+        CHECK_EQ(first.size(), static_cast<size_t>(4));
+        CHECK_TRUE(km106.ProcessKeyDown(win_vk::kHangul, 0xF2, false, true, false, no_mods, 0, 1040).empty());
+        CHECK_TRUE(km106.ProcessKeyDown(win_vk::kHangul, 0xF2, false, true, false, no_mods, 0, 1080).empty());
+        auto second = km106.ProcessKeyDown(win_vk::kHangul, 0xF2, false, true, false, no_mods, 0, 1400);
+        CHECK_TRUE(km106.last_key_down_toggled_lang());
+        CHECK_EQ(second.size(), static_cast<size_t>(4));
+    }
 
     // 4. VK_HANJA (0x19) sends atomic Option_L + Return
-    auto hanja = km.ProcessKeyDown(win_vk::kHanja, 0xF1, false, false, false, no_mods, 0, 2400);
+    auto hanja = km.ProcessKeyDown(win_vk::kHanja, 0xF1, false, false, false, no_mods, 0, 3400);
     CHECK_EQ(hanja.size(), static_cast<size_t>(4));
     CHECK_EQ(hanja[0].keysym, rfb_keysym::kAltL);
     CHECK_EQ(hanja[1].keysym, rfb_keysym::kReturn);
 
     // 5. Bare Right Alt tap triggers Option_R release + Control_L + Space toggle
-    auto ralt_down = km.ProcessKeyDown(win_vk::kMenu, 0x38, true, false, false, alt_mods, 0, 3000);
+    auto ralt_down = km.ProcessKeyDown(win_vk::kMenu, 0x38, true, false, false, alt_mods, 0, 3600);
     CHECK_EQ(ralt_down.size(), static_cast<size_t>(1));
     CHECK_EQ(ralt_down[0].keysym, rfb_keysym::kAltR);
     CHECK_TRUE(ralt_down[0].down);
 
-    auto ralt_up = km.ProcessKeyUp(win_vk::kMenu, 0x38, true, false, no_mods, 0, 3120);
+    auto ralt_up = km.ProcessKeyUp(win_vk::kMenu, 0x38, true, false, no_mods, 0, 3720);
     CHECK_EQ(ralt_up.size(), static_cast<size_t>(5));
     CHECK_EQ(ralt_up[0].keysym, rfb_keysym::kAltR);
     CHECK_TRUE(!ralt_up[0].down);
     CHECK_EQ(ralt_up[1].keysym, rfb_keysym::kControlL);
     CHECK_EQ(ralt_up[2].keysym, 0x0020u);
 
+    // 5b. Fast typing pre-rollover into Right Alt (previous letter/Shift still held on Right Alt down)
+    // must still toggle on Right Alt release!
+    km.ProcessKeyDown('A', 0x1E, false, false, false, no_mods, 'a', 3950);
+    km.ProcessKeyDown(win_vk::kMenu, 0x38, true, false, false, alt_mods, 0, 3960);
+    km.ProcessKeyUp('A', 0x1E, false, false, alt_mods, 'a', 3980);
+    auto ralt_roll_up = km.ProcessKeyUp(win_vk::kMenu, 0x38, true, false, no_mods, 0, 4000);
+    CHECK_TRUE(km.last_key_up_toggled_lang());
+    CHECK_EQ(ralt_roll_up.size(), static_cast<size_t>(5));
+
+    // Shift pre-rollover into Right Alt also toggles cleanly
+    km.ProcessKeyDown(win_vk::kShift, 0x2A, false, false, false, shift_mods, 0, 4200);
+    KeyModifierState shift_alt_mods{};
+    shift_alt_mods.shift = true;
+    shift_alt_mods.alt = true;
+    km.ProcessKeyDown(win_vk::kMenu, 0x38, true, false, false, shift_alt_mods, 0, 4210);
+    km.ProcessKeyUp(win_vk::kShift, 0x2A, false, false, alt_mods, 0, 4230);
+    auto ralt_shift_up = km.ProcessKeyUp(win_vk::kMenu, 0x38, true, false, no_mods, 0, 4250);
+    CHECK_TRUE(km.last_key_up_toggled_lang());
+    CHECK_EQ(ralt_shift_up.size(), static_cast<size_t>(5));
+
+    // Left Alt held + Right Alt must NOT toggle
+    km.ProcessKeyDown(win_vk::kMenu, 0x38, false, false, false, alt_mods, 0, 4450);
+    km.ProcessKeyDown(win_vk::kMenu, 0x38, true, false, false, alt_mods, 0, 4460);
+    auto ralt_with_lalt_up = km.ProcessKeyUp(win_vk::kMenu, 0x38, true, false, alt_mods, 0, 4480);
+    CHECK_TRUE(!km.last_key_up_toggled_lang());
+    CHECK_EQ(ralt_with_lalt_up.size(), static_cast<size_t>(1));
+    km.ProcessKeyUp(win_vk::kMenu, 0x38, false, false, no_mods, 0, 4500);
+
     // 6. Chorded Right Alt + Left Arrow must NOT trigger language toggle
-    km.ProcessKeyDown(win_vk::kMenu, 0x38, true, false, false, alt_mods, 0, 4000);
-    auto left_step = km.ProcessKeyDown(win_vk::kLeft, 0x4B, true, false, false, alt_mods, 0, 4050);
+    km.ProcessKeyDown(win_vk::kMenu, 0x38, true, false, false, alt_mods, 0, 4700);
+    auto left_step = km.ProcessKeyDown(win_vk::kLeft, 0x4B, true, false, false, alt_mods, 0, 4750);
     CHECK_EQ(left_step.size(), static_cast<size_t>(1));
     CHECK_EQ(left_step[0].keysym, rfb_keysym::kLeft);
-    km.ProcessKeyUp(win_vk::kLeft, 0x4B, true, false, alt_mods, 0, 4080);
-    auto ralt_chord_up = km.ProcessKeyUp(win_vk::kMenu, 0x38, true, false, no_mods, 0, 4100);
+    km.ProcessKeyUp(win_vk::kLeft, 0x4B, true, false, alt_mods, 0, 4780);
+    auto ralt_chord_up = km.ProcessKeyUp(win_vk::kMenu, 0x38, true, false, no_mods, 0, 4800);
     CHECK_EQ(ralt_chord_up.size(), static_cast<size_t>(1));
     CHECK_EQ(ralt_chord_up[0].keysym, rfb_keysym::kAltR);
 
@@ -2963,8 +3016,9 @@ void TestMagicTypingOverlayAndKeyQueue() {
         CHECK_TRUE(q.PopDue(t0 + std::chrono::milliseconds(112), &out, &wake));
         CHECK_EQ(out[0].keysym, rfb_keysym::kReturn);
 
-        // Language toggle barrier flushes preceding held key, fires in FIFO order,
-        // and enforces kLangSwitchGuardMs (30ms) before the following keystroke.
+        // Language toggle barrier flushes preceding held key, waits kLangPreSwitchGuardMs (24ms)
+        // so port 5900 delivers preceding keys before helper port 5901 switches, and enforces
+        // kLangSwitchGuardMs (55ms) after completion before the following keystroke.
         q.EnqueueTap('y', 11, true, 50, t0 + std::chrono::milliseconds(200));
         q.EnqueueLanguageToggle(t0 + std::chrono::milliseconds(202));
         q.EnqueueTap('z', 12, false, 0, t0 + std::chrono::milliseconds(204));
@@ -2975,15 +3029,18 @@ void TestMagicTypingOverlayAndKeyQueue() {
         CHECK_TRUE(!is_lang);
         CHECK_EQ(out[0].keysym, static_cast<uint32_t>('y'));
 
-        // Language toggle fires after short 6ms spacing
-        CHECK_TRUE(!q.PopDue(t0 + std::chrono::milliseconds(205), &out, &wake, &is_lang));
-        CHECK_TRUE(q.PopDue(t0 + std::chrono::milliseconds(208), &out, &wake, &is_lang));
+        // Language toggle waits kLangPreSwitchGuardMs (24ms) after preceding key
+        CHECK_TRUE(!q.PopDue(t0 + std::chrono::milliseconds(220), &out, &wake, &is_lang));
+        CHECK_TRUE(q.PopDue(t0 + std::chrono::milliseconds(226), &out, &wake, &is_lang));
         CHECK_TRUE(is_lang);
         CHECK_TRUE(out.empty());
 
-        // Following keystroke 'z' waits kLangSwitchGuardMs (30ms) so macOS finishes switching first
-        CHECK_TRUE(!q.PopDue(t0 + std::chrono::milliseconds(230), &out, &wake, &is_lang));
-        CHECK_TRUE(q.PopDue(t0 + std::chrono::milliseconds(238), &out, &wake, &is_lang));
+        // Simulate toggle taking 10ms on the wire/helper, then finishing at t0 + 236ms
+        q.MarkLangToggleFinished(t0 + std::chrono::milliseconds(236));
+
+        // Following keystroke 'z' waits kLangSwitchGuardMs (55ms) after toggle completion
+        CHECK_TRUE(!q.PopDue(t0 + std::chrono::milliseconds(285), &out, &wake, &is_lang));
+        CHECK_TRUE(q.PopDue(t0 + std::chrono::milliseconds(291), &out, &wake, &is_lang));
         CHECK_TRUE(!is_lang);
         CHECK_EQ(out[0].keysym, static_cast<uint32_t>('z'));
     }

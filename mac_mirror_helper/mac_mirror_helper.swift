@@ -217,8 +217,17 @@ final class AccessibilityInspector {
         snapshot.windowContext = recentWindows[pid]?.token ?? 0
         snapshot.windowRect = RectPayload(x: origin.x, y: origin.y, w: size.width, h: size.height, valid: true)
     }
+    private struct PendingLanguageSwitch {
+        let fromID: String
+        let targetID: String
+        let target: TISInputSource
+        let deadline: TimeInterval
+        var retriesLeft: Int
+    }
     private var lastKoreanSourceID: String? = nil
     private var lastAsciiSourceID: String? = nil
+    private var lastToggleUptime: TimeInterval = -10.0
+    private var pendingSwitch: PendingLanguageSwitch? = nil
     private let editableRoles: Set<String> = [
         "AXTextField",
         "AXTextArea",
@@ -515,9 +524,25 @@ final class AccessibilityInspector {
         return false
     }
 
+    private func drainInputSourceRunLoop() {
+        for _ in 0..<8 {
+            if CFRunLoopRunInMode(.defaultMode, 0.0, true) != .handledSource {
+                break
+            }
+        }
+    }
+
+    private func currentInputSourceID() -> String {
+        drainInputSourceRunLoop()
+        guard let srcRef = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
+            return ""
+        }
+        return inputSourceID(srcRef)
+    }
+
     private func queryInputLanguage() -> String {
-        // Pump CFRunLoop briefly so Carbon TIS refreshes cached current input source.
-        CFRunLoopRunInMode(.defaultMode, 0.0, false)
+        // Drain pending Carbon TIS runloop notifications so cached input source stays fresh.
+        drainInputSourceRunLoop()
         guard let srcRef = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
             return "en"
         }
@@ -548,17 +573,61 @@ final class AccessibilityInspector {
             .takeRetainedValue() as? [TISInputSource] else {
             return []
         }
-        return list
+        var seen = Set<String>()
+        var unique: [TISInputSource] = []
+        unique.reserveCapacity(list.count)
+        for src in list {
+            let sid = inputSourceID(src)
+            if sid.isEmpty || seen.contains(sid) {
+                continue
+            }
+            seen.insert(sid)
+            unique.append(src)
+        }
+        return unique
     }
 
-    // Directly switches macOS input source via Carbon TISSelectInputSource (~10-25ms),
+    // Re-asserts a freshly requested language switch if macOS TSM/IMK (especially CJK/Gureum)
+    // spontaneously reverts back to the previous input source within the short settle window.
+    @discardableResult
+    func enforcePendingLanguageSwitch() -> Bool {
+        guard var pending = pendingSwitch else {
+            return false
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now >= pending.deadline || pending.retriesLeft <= 0 {
+            pendingSwitch = nil
+            return false
+        }
+        let curID = currentInputSourceID()
+        if curID == pending.fromID {
+            _ = TISSelectInputSource(pending.target)
+            CFRunLoopRunInMode(.defaultMode, 0.005, false)
+            pending.retriesLeft -= 1
+            pendingSwitch = (pending.retriesLeft > 0) ? pending : nil
+            return true
+        }
+        return false
+    }
+
+    // Directly switches macOS input source via Carbon TISSelectInputSource (~10-40ms),
     // bypassing screensharingd CGEvent injection and AppleSymbolicHotKeys Control+Space
-    // switcher HUD latency (~300-1000ms+).
+    // switcher HUD latency (~300-1000ms+), with debounce, settle verification, and
+    // a short TSM/CJK revert guard.
     @discardableResult
     func toggleInputLanguage() -> String {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastToggleUptime < 0.16 {
+            return queryInputLanguage()
+        }
+        lastToggleUptime = now
+        pendingSwitch = nil
+
+        let beforeID = currentInputSourceID()
         let currentlyKorean = (queryInputLanguage() == "ko")
         let sources = listSelectableKeyboardSources()
         let layoutType = (kTISTypeKeyboardLayout as String?) ?? "TISTypeKeyboardLayout"
+        let modeType = (kTISTypeKeyboardInputMode as String?) ?? "TISTypeKeyboardInputMode"
 
         var target: TISInputSource? = nil
         if currentlyKorean {
@@ -568,7 +637,7 @@ final class AccessibilityInspector {
             if target == nil,
                let asciiLayout = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue() {
                 let aid = inputSourceID(asciiLayout)
-                if !aid.isEmpty && !isKoreanSource(asciiLayout) {
+                if !aid.isEmpty && !isKoreanSource(asciiLayout) && !aid.lowercased().hasSuffix(".system") {
                     target = asciiLayout
                 }
             }
@@ -592,6 +661,19 @@ final class AccessibilityInspector {
                 target = sources.first { src in
                     let lower = inputSourceID(src).lowercased()
                     return isKoreanSource(src) &&
+                        inputSourceType(src) == modeType &&
+                        (lower.contains("2set") || lower.contains("han2"))
+                }
+            }
+            if target == nil {
+                target = sources.first { src in
+                    isKoreanSource(src) && inputSourceType(src) == modeType
+                }
+            }
+            if target == nil {
+                target = sources.first { src in
+                    let lower = inputSourceID(src).lowercased()
+                    return isKoreanSource(src) &&
                         (lower.contains("2set") || lower.contains("han2") || lower.contains("korean"))
                 }
             }
@@ -601,9 +683,33 @@ final class AccessibilityInspector {
         }
 
         if let dst = target {
+            let targetID = inputSourceID(dst)
             _ = TISSelectInputSource(dst)
-            CFRunLoopRunInMode(.defaultMode, 0.002, false)
+            var settled = false
+            for attempt in 0..<10 {
+                CFRunLoopRunInMode(.defaultMode, 0.005, false)
+                if currentInputSourceID() == targetID {
+                    settled = true
+                    break
+                }
+                if attempt == 4 {
+                    _ = TISSelectInputSource(dst)
+                }
+            }
+            if !settled {
+                _ = TISSelectInputSource(dst)
+                CFRunLoopRunInMode(.defaultMode, 0.005, false)
+            }
+            if !beforeID.isEmpty && !targetID.isEmpty && beforeID != targetID {
+                pendingSwitch = PendingLanguageSwitch(
+                    fromID: beforeID,
+                    targetID: targetID,
+                    target: dst,
+                    deadline: ProcessInfo.processInfo.systemUptime + 0.30,
+                    retriesLeft: 2)
+            }
         }
+        lastToggleUptime = ProcessInfo.processInfo.systemUptime
         return queryInputLanguage()
     }
 
@@ -1319,6 +1425,10 @@ while true {
     if clients.isEmpty {
         lastSnap = nil
         continue
+    }
+
+    if inspector.enforcePendingLanguageSwitch() {
+        commandTriggered = true
     }
 
     var snap = inspector.captureSnapshot()

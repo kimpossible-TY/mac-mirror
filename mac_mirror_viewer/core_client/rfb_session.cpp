@@ -1219,6 +1219,10 @@ private:
                             SendSingleWireKey(rfb_keysym::kControlL, false);
                         }
                     }
+                    {
+                        std::lock_guard<std::mutex> lock(key_mutex_);
+                        key_queue_.MarkLangToggleFinished(RfbKeyQueue::Clock::now());
+                    }
                 } else if (!batch.empty()) {
                     uint8_t wire[16];
                     size_t wire_len = 0;

@@ -19,8 +19,9 @@ fi
 
 mkdir -p "${BIN_DIR}" "${LOG_DIR}" "${PLIST_DIR}"
 
-TMP_BIN="$(mktemp "${BIN_DIR}/.mac-mirror-helper.XXXXXX")"
-trap 'rm -f "$TMP_BIN"' EXIT
+TMP_DIR="$(mktemp -d "${BIN_DIR}/.mac-mirror-helper-build.XXXXXX")"
+TMP_BIN="${TMP_DIR}/mac-mirror-helper"
+trap 'find "$TMP_DIR" -delete 2>/dev/null || true' EXIT
 
 echo "Building ${SRC_FILE} -> ${INSTALL_BIN}..."
 "${SCRIPT_DIR}/build.sh" "${TMP_BIN}"

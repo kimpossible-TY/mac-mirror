@@ -35,7 +35,8 @@ public:
     static constexpr int kBusyTapSpacingMs      = 6;
     static constexpr int kBacklogTapSpacingMs   = 4;
     static constexpr int kBackspaceGuardMs      = 14;
-    static constexpr int kLangSwitchGuardMs     = 30;
+    static constexpr int kLangPreSwitchGuardMs  = 24;
+    static constexpr int kLangSwitchGuardMs     = 55;
     static constexpr int kDefaultMagicHoldMs    = 32;
 
     void Clear() {
@@ -140,6 +141,14 @@ public:
         }
     }
 
+    // Updates last_sent_time_ once a language toggle (helper or RFB chord) finishes transmitting
+    // so kLangSwitchGuardMs is measured from completion rather than dispatch start.
+    void MarkLangToggleFinished(TimePoint now) noexcept {
+        if (has_last_sent_ && last_sent_was_lang_toggle_ && now > last_sent_time_) {
+            last_sent_time_ = now;
+        }
+    }
+
     // Pops the next due wire event(s) at `now`.
     // Returns true if at least one wire event (or a language-toggle barrier) was popped.
     // When false and queue is non-empty, `*out_next_wake` is set to the earliest wake time.
@@ -236,14 +245,15 @@ private:
         if (next.is_delay_barrier) {
             return 0;
         }
-        // Give macOS TISSelectInputSource a brief settle window so immediate typing
+        // Give macOS TISSelectInputSource / TSM a brief settle window so immediate typing
         // after Han/Eng never arrives in the previous language.
         if (last_sent_was_lang_toggle_) {
             return kLangSwitchGuardMs;
         }
-        // Language toggle itself fires immediately after preceding keys finish.
+        // Let preceding RFB keystrokes (and Right Alt KeyUp) finish arriving on port 5900
+        // before dispatching toggle_lang on the helper side-channel (port 5901).
         if (next.is_lang_toggle) {
-            return last_sent_was_backspace_ ? kBackspaceGuardMs : 6;
+            return kLangPreSwitchGuardMs;
         }
         // Modifiers should never stall shortcuts (e.g. Cmd+C, Ctrl+Space).
         if (!next.is_tap && IsModifierKeysym(next.keysym)) {

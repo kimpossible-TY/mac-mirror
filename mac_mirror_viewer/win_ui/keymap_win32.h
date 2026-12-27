@@ -109,7 +109,7 @@ struct KeyEventStep {
 class KeyMapEngine {
 public:
     static constexpr uint64_t kRightAltTapMaxMs = 450u;
-    static constexpr uint64_t kLangToggleDebounceMs = 120u;
+    static constexpr uint64_t kLangToggleDebounceMs = 160u;
 
     void SetSwapCtrlCmd(bool swap) noexcept { swap_ctrl_cmd_ = swap; }
     bool swap_ctrl_cmd() const noexcept { return swap_ctrl_cmd_; }
@@ -147,10 +147,12 @@ public:
     }
 
     bool IsLanguageToggleDown(uint32_t vk, bool is_repeat, const KeyModifierState& mods) const noexcept {
-        if (is_repeat) return false;
-        if (vk == win_vk::kHangul && !mods.shift && !mods.ctrl && !mods.alt && !mods.win) {
+        // Allow Shift/Alt rollover and missing-WM_KEYUP bit-30 state on VK_HANGUL;
+        // ProcessKeyDown applies time-based repeat filtering and debouncing.
+        if (vk == win_vk::kHangul && !mods.ctrl && !mods.win) {
             return true;
         }
+        if (is_repeat) return false;
         // macOS Control+Space shortcut (Win+Space when swap_ctrl_cmd is on, Ctrl+Space when off)
         if (vk == win_vk::kSpace && !mods.shift && !mods.alt) {
             return swap_ctrl_cmd_ ? (mods.win && !mods.ctrl) : (mods.ctrl && !mods.win);
@@ -206,14 +208,25 @@ public:
             right_alt_tap_candidate_ = false;
         }
 
-        // Korean Hangul key (VK_HANGUL / 0x15): send atomic macOS Control+Space
-        // input-source switch (ignore auto-repeat; Windows often omits WM_KEYUP).
+        // Korean Hangul key (VK_HANGUL / 0x15): send atomic macOS input-source toggle.
+        // Windows 103/106 keyboards frequently omit WM_KEYUP for scancode 0xF2, leaving
+        // lParam bit 30 (is_repeat) stuck at 1 on subsequent real presses, and Korean 101
+        // Type 1 drivers / fast typists can overlap with Shift or Alt.
         if (vk == win_vk::kHangul) {
-            if (!is_repeat && !mods.shift && !mods.ctrl && !mods.alt && !mods.win) {
-                const size_t before = out.size();
-                EmitInputSourceToggle(&out, now_ms);
-                if (out.size() > before) {
-                    last_key_down_toggled_lang_ = true;
+            if (!mods.ctrl && !mods.win) {
+                const bool repeat_blocked =
+                    is_repeat &&
+                    (hangul_seen_keyup_ ||
+                     (has_last_hangul_down_ && now_ms >= last_hangul_down_ms_ &&
+                      (now_ms - last_hangul_down_ms_) < kLangToggleDebounceMs));
+                has_last_hangul_down_ = true;
+                last_hangul_down_ms_ = now_ms;
+                if (!repeat_blocked) {
+                    const size_t before = out.size();
+                    EmitInputSourceToggle(&out, now_ms);
+                    if (out.size() > before) {
+                        last_key_down_toggled_lang_ = true;
+                    }
                 }
             }
             return out;
@@ -234,11 +247,12 @@ public:
             return out;
         }
 
-        // Track clean bare Right Alt press so US-layout / 101-key Windows keyboards
+        // Track clean Right Alt press so US-layout / 101-key Windows keyboards
         // (where physical Han/Eng sends Right Alt) also toggle macOS input source on tap,
-        // while still acting as macOS Option_R whenever chorded with another key or mouse.
-        if (is_right_alt && !is_repeat && !mods.shift && !mods.ctrl && !mods.win &&
-            active_by_scan_.empty()) {
+        // including fast typing rollover from a preceding character or Shift key, while
+        // still acting as macOS Option_R whenever chorded with a subsequent key or mouse.
+        if (is_right_alt && !is_repeat && !mods.ctrl && !mods.win &&
+            !HasBlockingModifierActive()) {
             right_alt_tap_candidate_ = true;
             right_alt_down_ms_ = now_ms;
         }
@@ -262,7 +276,11 @@ public:
                                            uint64_t now_ms) {
         std::vector<KeyEventStep> out;
         last_key_up_toggled_lang_ = false;
-        if (vk == win_vk::kHangul || vk == win_vk::kHanja) {
+        if (vk == win_vk::kHangul) {
+            hangul_seen_keyup_ = true;
+            return out;
+        }
+        if (vk == win_vk::kHanja) {
             return out;
         }
 
@@ -322,6 +340,19 @@ private:
     bool IsKeysymActive(uint32_t keysym) const noexcept {
         for (const auto& kv : active_by_scan_) {
             if (kv.second == keysym) return true;
+        }
+        return false;
+    }
+
+    bool HasBlockingModifierActive() const noexcept {
+        for (const auto& kv : active_by_scan_) {
+            const uint32_t sym = kv.second;
+            if (sym == rfb_keysym::kControlL || sym == rfb_keysym::kControlR ||
+                sym == rfb_keysym::kSuperL || sym == rfb_keysym::kSuperR ||
+                sym == rfb_keysym::kMetaL || sym == rfb_keysym::kMetaR ||
+                sym == rfb_keysym::kAltL) {
+                return true;
+            }
         }
         return false;
     }
@@ -472,6 +503,9 @@ private:
     uint64_t right_alt_down_ms_ = 0;
     bool has_last_lang_toggle_ = false;
     uint64_t last_lang_toggle_ms_ = 0;
+    bool hangul_seen_keyup_ = false;
+    bool has_last_hangul_down_ = false;
+    uint64_t last_hangul_down_ms_ = 0;
     bool last_key_down_toggled_lang_ = false;
     bool last_key_up_toggled_lang_ = false;
     std::unordered_map<uint16_t, uint32_t> active_by_scan_;
@@ -522,7 +556,7 @@ public:
 
         bool overlay_dirty = false;
 
-        if (magic && engine_.IsLanguageToggleDown(vk, is_repeat, mods)) {
+        if (magic && vk == win_vk::kSpace && engine_.IsLanguageToggleDown(vk, is_repeat, mods)) {
             magic->ToggleLanguageLocal();
             overlay_dirty = magic->active();
         }
@@ -569,6 +603,10 @@ public:
             vk, scancode, extended, is_repeat, is_right_shift, mods, ascii, now_ms);
         if (engine_.last_key_down_toggled_lang()) {
             session->EnqueueLanguageToggle(std::move(fast_lang_toggle));
+            if (magic) {
+                magic->ToggleLanguageLocal();
+                overlay_dirty = overlay_dirty || magic->active();
+            }
             return overlay_dirty;
         }
         for (const auto& step : steps) {
