@@ -4,6 +4,7 @@
 #ifdef _WIN32
 
 #include <dwmapi.h>
+#include <psapi.h>
 #include <imm.h>
 #include <windowsx.h>
 
@@ -2505,6 +2506,20 @@ int ViewerApp::Run(HINSTANCE hinstance) {
 
         const uint64_t now_ms = NowMs();
         UpdateAnimationsAndTimers(now_ms);
+        // Numeric telemetry independent of Present, including when minimized.
+        static const bool trace_memory = _wgetenv(L"MAC_MIRROR_TRACE") != nullptr;
+        static uint64_t next_sample_ms = 0;
+        if (trace_memory && now_ms >= next_sample_ms) {
+            next_sample_ms = now_ms + 250;
+            PROCESS_MEMORY_COUNTERS_EX pm{};
+            if (GetProcessMemoryInfo(GetCurrentProcess(),
+                    reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm), sizeof(pm))) {
+                constexpr double mib = 1024.0 * 1024.0;
+                mirror_perf::record("memory", last_rendered_frame_gen_, pm.PrivateUsage / mib,
+                    pm.WorkingSetSize / mib, pm.PeakPagefileUsage / mib, IsIconic(hwnd_),
+                    GetForegroundWindow() == hwnd_);
+            }
+        }
 
         // Keep receiving into the latest framebuffer, but avoid queuing GPU
         // uploads while the minimized swap chain cannot present. WM_SIZE

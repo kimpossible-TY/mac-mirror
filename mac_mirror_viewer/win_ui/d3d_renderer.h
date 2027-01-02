@@ -276,6 +276,12 @@ public:
 private:
     bool CreateSwapChainResources();
     void ReleaseSwapChainResources();
+    bool CreateUploadSurface(uint32_t width, uint32_t height);
+    void ReleaseUploadSurface();
+    ID3D11Texture2D* StageFullFrame(const FramebufferLock& fb);
+    ID3D11Texture2D* upload_stage_[2]{};
+    ID3D11Texture2D* display_texture_ = nullptr;
+    unsigned upload_slot_ = 0;
     bool EnsureTextFormats(float dpi_scale);
     bool BuildCursorGeometry();
 

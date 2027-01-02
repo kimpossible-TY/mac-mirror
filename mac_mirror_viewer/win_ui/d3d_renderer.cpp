@@ -294,6 +294,56 @@ bool D3DRenderer::CreateSwapChainResources() {
     return true;
 }
 
+void D3DRenderer::ReleaseUploadSurface() {
+    for (auto& slot : upload_stage_) SafeRelease(slot);
+    SafeRelease(display_texture_);
+    upload_slot_ = 0;
+}
+
+bool D3DRenderer::CreateUploadSurface(uint32_t width, uint32_t height) {
+    if (width != 1920 || height != 1080) return false;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.ArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    for (auto& slot : upload_stage_) {
+        if (FAILED(d3d_device_->CreateTexture2D(&desc, nullptr, &slot))) return false;
+    }
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.CPUAccessFlags = 0;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    if (FAILED(d3d_device_->CreateTexture2D(&desc, nullptr, &display_texture_))) return false;
+    IDXGISurface* surface = nullptr;
+    if (FAILED(display_texture_->QueryInterface(IID_PPV_ARGS(&surface)))) return false;
+    const auto props = D2D1::BitmapProperties(
+        D2D1::PixelFormat(desc.Format, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
+    HRESULT hr = d2d_rt_->CreateSharedBitmap(__uuidof(IDXGISurface), surface, &props, &frame_bitmap_);
+    surface->Release();
+    return SUCCEEDED(hr) && frame_bitmap_;
+}
+
+ID3D11Texture2D* D3DRenderer::StageFullFrame(const FramebufferLock& fb) {
+    if (!display_texture_) return nullptr;
+    // WRITE (not DISCARD) waits for both GPU consumers before reusing a slot.
+    // At 1080p two slots bound the CPU upload buffers to about 16 MiB.
+    auto* stage = upload_stage_[upload_slot_];
+    D3D11_MAPPED_SUBRESOURCE dst{};
+    const auto start = mirror_perf::Clock::now();
+    if (FAILED(d3d_context_->Map(stage, 0, D3D11_MAP_WRITE, 0, &dst))) return nullptr;
+    const double wait = mirror_perf::ms(start);
+    for (uint32_t y = 0; y < fb.height; ++y) {
+        std::memcpy(static_cast<uint8_t*>(dst.pData) + y * dst.RowPitch,
+                    fb.pixels_bgra + y * fb.stride_bytes, fb.width * 4u);
+    }
+    d3d_context_->Unmap(stage, 0);
+    mirror_perf::record("stage", fb.generation, wait, upload_slot_);
+    upload_slot_ ^= 1u;
+    return stage;
+}
+
 void D3DRenderer::ReleaseSwapChainResources() {
     app_switch_.Reset();
 #if MAC_MIRROR_HAS_FRAME_INTERPOLATOR
@@ -312,6 +362,7 @@ void D3DRenderer::ReleaseSwapChainResources() {
     edge_bitmap_.Reset();
     has_prev_frame_bitmap_ = false;
     SafeRelease(frame_bitmap_);
+    ReleaseUploadSurface();
     SafeRelease(brush_);
     SafeRelease(d2d_ctx_);
     SafeRelease(d2d_rt_);
@@ -487,6 +538,7 @@ void D3DRenderer::SyncFramebuffer(RfbSession* session,
         SafeRelease(prev_frame_bitmap_);
         has_prev_frame_bitmap_ = false;
         SafeRelease(frame_bitmap_);
+        ReleaseUploadSurface();
         scroll_interp_.Reset();
         app_switch_.Reset();
 #if MAC_MIRROR_HAS_FRAME_INTERPOLATOR
@@ -500,9 +552,16 @@ void D3DRenderer::SyncFramebuffer(RfbSession* session,
 #endif
         D2D1_BITMAP_PROPERTIES bmp_props = D2D1::BitmapProperties(
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
-        HRESULT hr = d2d_rt_->CreateBitmap(
-            D2D1::SizeU(fb.width, fb.height), fb.pixels_bgra, fb.stride_bytes, &bmp_props, &frame_bitmap_);
-        if (SUCCEEDED(hr) && frame_bitmap_) {
+        auto* initial = CreateUploadSurface(fb.width, fb.height) ? StageFullFrame(fb) : nullptr;
+        if (initial) {
+            d3d_context_->CopyResource(display_texture_, initial);
+        } else {
+            SafeRelease(frame_bitmap_);
+            ReleaseUploadSurface();
+            d2d_rt_->CreateBitmap(D2D1::SizeU(fb.width, fb.height), fb.pixels_bgra,
+                                  fb.stride_bytes, &bmp_props, &frame_bitmap_);
+        }
+        if (frame_bitmap_) {
             (void)d2d_rt_->CreateBitmap(
                 D2D1::SizeU(fb.width, fb.height), fb.pixels_bgra, fb.stride_bytes, &bmp_props, &prev_frame_bitmap_);
             has_prev_frame_bitmap_ = false;
@@ -527,13 +586,17 @@ void D3DRenderer::SyncFramebuffer(RfbSession* session,
                                             {},
                                             full_bounds,
                                             now_ms,
-                                            active_crop);
+                                            active_crop, initial);
             }
 #endif
         }
         return;
     }
 
+    const bool full = dirty_rects.empty() ||
+        (dirty_rects.size() == 1 && !dirty_rects[0].x && !dirty_rects[0].y &&
+         dirty_rects[0].w == fb.width && dirty_rects[0].h == fb.height);
+    auto* staged = full ? StageFullFrame(fb) : nullptr;
     app_switch_.OnPixels(fb.generation);
     // Compute dirty bounding box before uploading so wheel-scroll translation detection
     // can compare prev_fb_bgra_ against the new framebuffer strictly within the changed area.
@@ -594,7 +657,7 @@ void D3DRenderer::SyncFramebuffer(RfbSession* session,
                                     dirty_rects,
                                     interp_dirty_bounds,
                                     now_ms,
-                                    active_crop);
+                                    active_crop, staged);
     }
 #endif
 #if MAC_MIRROR_HAS_PERIODIC_ANIM_LEARNER
@@ -627,7 +690,10 @@ void D3DRenderer::SyncFramebuffer(RfbSession* session,
         }
     }
 
-    if (dirty_rects.empty()) {
+    if (staged) {
+        d3d_context_->CopyResource(display_texture_, staged);
+        prev_fb_bgra_.assign(fb.pixels_bgra, fb.pixels_bgra + expected_bytes);
+    } else if (dirty_rects.empty()) {
         D2D1_RECT_U full_rect = D2D1::RectU(0, 0, fb.width, fb.height);
         frame_bitmap_->CopyFromMemory(&full_rect, fb.pixels_bgra, fb.stride_bytes);
         prev_fb_bgra_.assign(fb.pixels_bgra, fb.pixels_bgra + expected_bytes);

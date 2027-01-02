@@ -2000,7 +2000,8 @@ bool D3DFrameInterpolator::PushFramePair(ID2D1RenderTarget* d2d_rt,
                                          const std::vector<Rect>& dirty_rects,
                                          const Rect& dirty_bounds,
                                          uint64_t now_ms,
-                                         const Rect& active_crop) {
+                                         const Rect& active_crop,
+                                         ID3D11Texture2D* staged_frame) {
     if (!available_ || !device_ || !context_ || !curr_bgra ||
         width < 16u || height < 16u || stride_bytes < width * 4u) {
         return false;
@@ -2036,11 +2037,19 @@ bool D3DFrameInterpolator::PushFramePair(ID2D1RenderTarget* d2d_rt,
     crop_x_ = cx;
     crop_y_ = cy;
 
+    auto upload_crop = [&]() {
+        if (staged_frame) {
+            D3D11_BOX box{cx, cy, 0, cx + cw, cy + ch, 1};
+            context_->CopySubresourceRegion(curr_tex_, 0, 0, 0, 0, staged_frame, 0, &box);
+        } else {
+            const auto* src = curr_bgra + static_cast<size_t>(cy) * stride_bytes + cx * 4u;
+            context_->UpdateSubresource(curr_tex_, 0, nullptr, src, stride_bytes, 0);
+        }
+    };
+
     // First frame after creation, crop change, or dimension change: seed GPU ping-pong pair cleanly.
     if (!has_gpu_frame_) {
-        const uint8_t* crop_ptr =
-            curr_bgra + static_cast<size_t>(cy) * stride_bytes + static_cast<size_t>(cx) * 4u;
-        context_->UpdateSubresource(curr_tex_, 0, nullptr, crop_ptr, stride_bytes, 0);
+        upload_crop();
         context_->CopyResource(prev_tex_, curr_tex_);
         if (d2d_rt) {
             EnsureSharedBitmap(d2d_rt);
@@ -2168,9 +2177,7 @@ bool D3DFrameInterpolator::PushFramePair(ID2D1RenderTarget* d2d_rt,
         dirty_local_w_ = local_bw;
         dirty_local_h_ = local_bh;
     } else {
-        const uint8_t* crop_ptr =
-            curr_bgra + static_cast<size_t>(cy) * stride_bytes + static_cast<size_t>(cx) * 4u;
-        context_->UpdateSubresource(curr_tex_, 0, nullptr, crop_ptr, stride_bytes, 0);
+        upload_crop();
         dirty_local_x_ = 0u;
         dirty_local_y_ = 0u;
         dirty_local_w_ = cw;

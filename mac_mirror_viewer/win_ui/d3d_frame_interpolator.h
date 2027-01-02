@@ -92,7 +92,8 @@ public:
                        const std::vector<Rect>& dirty_rects,
                        const Rect& dirty_bounds,
                        uint64_t now_ms,
-                       const Rect& active_crop = Rect{});
+                       const Rect& active_crop = Rect{},
+                       ID3D11Texture2D* staged_frame = nullptr);
 
     // Must be called BEFORE `d2d_rt->BeginDraw()`.
     // Synthesizes intermediate frame on GPU for `OpticalFlow` or `Neural` when `SampleAlpha` is active,
