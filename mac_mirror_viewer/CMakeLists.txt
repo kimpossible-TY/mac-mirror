@@ -60,10 +60,12 @@ if(WIN32)
         list(APPEND WIN_UI_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/win_ui/d3d_frame_interpolator.cpp")
     endif()
 
-    add_executable(mac-mirror-viewer WIN32 ${WIN_UI_SOURCES})
+    enable_language(RC)
+    add_executable(mac-mirror-viewer WIN32 icon.rc ${WIN_UI_SOURCES})
     set_target_properties(mac-mirror-viewer PROPERTIES OUTPUT_NAME "mac-mirror-viewer")
 
     target_include_directories(mac-mirror-viewer PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/core_client"
         "${CMAKE_CURRENT_SOURCE_DIR}/win_ui"

@@ -1,3 +1,4 @@
+#include "mirror_perf.h"
 #include "../include/rfb_session.h"
 
 #include "rfb_adaptive.h"
@@ -17,6 +18,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "video_surface.h"
 
 namespace mac_mirror {
 
@@ -158,7 +160,7 @@ public:
                                     bool* out_resized) override {
         FramebufferLock fb_lock;
         fb_lock.lock = std::unique_lock<std::mutex>(fb_mutex_);
-        fb_lock.pixels_bgra = decoder_.PixelsBgra();
+        fb_lock.pixels_bgra = video_pixels_.empty() ? decoder_.PixelsBgra() : video_pixels_.data();
         fb_lock.width = decoder_.Width();
         fb_lock.height = decoder_.Height();
         fb_lock.stride_bytes = decoder_.StrideBytes();
@@ -385,6 +387,12 @@ public:
             stats.fps = adaptive_.GetFps(now);
             stats.rtt_ms = adaptive_.GetRttMs();
             stats.frames_received = adaptive_.GetFramesReceived();
+            if (!video_times_.empty()) {
+                stats.video_active = true;
+                stats.frames_received = video_count_;
+                stats.fps = std::count_if(video_times_.begin(),video_times_.end(),
+                    [now](auto t) { return now-t < std::chrono::seconds(1); });
+            }
         }
         return stats;
     }
@@ -453,7 +461,9 @@ private:
         append_clicks(step.dv, rfb_button::kWheelUp, rfb_button::kWheelDown);
         append_clicks(step.dh, rfb_button::kWheelRight, rfb_button::kWheelLeft);
         if (len == 0) return true;
-        return transport_.SendAll(batch, len);
+        if (!transport_.SendAll(batch, len)) return false;
+        last_wheel_ms_.store(SteadyMillis(), std::memory_order_release);
+        return true;
     }
 
     bool SendWireSetPixelFormat(const RfbPixelFormat& pf, std::string* err) {
@@ -469,8 +479,9 @@ private:
         // for scrolling code/documents over re-encoding pixel strips.
         static constexpr int32_t kEncodings[] = {
             rfb_encoding::kCopyRect,
-            rfb_encoding::kZRLE,
             rfb_encoding::kZlib,
+            rfb_encoding::kZRLE,
+            -250,  // RFB compression level 6 hint, ignored by unsupported servers.
             rfb_encoding::kHextile,
             rfb_encoding::kRaw,
             rfb_encoding::kCursor,
@@ -811,6 +822,7 @@ private:
         fb_height_.store(init_h, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lock(fb_mutex_);
+            video_pixels_.clear();
             fb_resized_ = true;
             dirty_rects_.clear();
             dirty_rects_.push_back(Rect{0, 0, init_w, init_h});
@@ -829,6 +841,7 @@ private:
             return;
         }
         decoder_.SetPixelFormat(active_pf);
+        mirror_perf::record("format",0,current_bpp);
         active_bpp_.store(current_bpp, std::memory_order_relaxed);
 
         UpdateState(SessionState::Connected, desktop_name);
@@ -836,6 +849,7 @@ private:
             callbacks_.on_connected(init_w, init_h, desktop_name);
         }
 
+        mirror_perf::record("size",0,init_w,init_h);
         uint16_t cur_w = init_w;
         uint16_t cur_h = init_h;
         bool fbur_in_flight = false;
@@ -853,16 +867,36 @@ private:
         auto last_fbur_sent_time = AdaptiveQualityController::Clock::now();
         auto last_fbu_received_time = last_fbur_sent_time;
         uint32_t watchdog_nudges = 0;
+        bool scroll_retry_sent = false;
+        uint64_t previous_retry_ms = 0;
+        uint64_t completed_ms = SteadyMillis();
+        // One extra incremental request at most per completed frame, only
+        // if the socket has drained. No background producer or request queue.
+        bool prefetched = false;
+        auto prefetch_time = last_fbur_sent_time;
         {
             std::lock_guard<std::mutex> lock(ctrl_mutex_);
             adaptive_.CommitAppliedFormat(current_bpp, true);
             adaptive_.OnUpdateRequestSent(last_fbur_sent_time, false);
         }
 
-        auto reader_fn = [this](void* dst, size_t len, std::string* r_err) -> bool {
-            return transport_.ReadExact(dst, len, r_err);
+        double read_ms=0, decode_ms=0;
+        size_t read_bytes=0;
+        auto reader_fn = [this,&read_ms,&read_bytes](void* dst, size_t len, std::string* r_err) -> bool {
+            auto start=mirror_perf::Clock::now();
+            bool ok=transport_.ReadExact(dst,len,r_err);
+            read_ms+=mirror_perf::ms(start);
+            read_bytes+=len;
+            return ok;
         };
 
+        VideoSurface surface(init_w == 1920 && init_h == 1080);
+        {
+            std::lock_guard<std::mutex> lock(ctrl_mutex_);
+            video_times_.clear();
+            video_count_ = 0;
+        }
+        bool video_active = false;
         // Main RFB streaming & Adaptive Quality loop
         while (!stop_requested_.load(std::memory_order_acquire)) {
             std::optional<PointerSample> due_ptr;
@@ -895,7 +929,47 @@ private:
                 }
             }
 
-            if (!fbur_in_flight) {
+            bool fresh = false;
+            uint64_t sequence = 0;
+            const bool live = cur_w == 1920 && cur_h == 1080 && surface.read(fresh,sequence);
+            if (live && fresh) {
+                uint64_t generation = 0;
+                {
+                    std::lock_guard<std::mutex> lock(fb_mutex_);
+                    video_pixels_.swap(surface.next);
+                    dirty_rects_.assign(1,Rect{0,0,cur_w,cur_h});
+                    generation = frame_generation_.fetch_add(1) + 1;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(ctrl_mutex_);
+                    const auto now = AdaptiveQualityController::Clock::now();
+                    video_times_.push_back(now);
+                    ++video_count_;
+                    while (now - video_times_.front() > std::chrono::seconds(1))
+                        video_times_.pop_front();
+                }
+                mirror_perf::record("video", generation, sequence);
+                if (callbacks_.on_frame_updated) callbacks_.on_frame_updated(generation);
+            }
+            if (video_active && !live) {
+                {
+                    std::lock_guard<std::mutex> lock(fb_mutex_);
+                    video_pixels_.clear();
+                    fb_resized_ = true;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(ctrl_mutex_);
+                    video_times_.clear();
+                    adaptive_.RequestFullRefresh();
+                    decision.request_full_refresh = true;
+                }
+                fbur_in_flight = false;
+                mirror_perf::record("fallback");
+            }
+            video_active = live;
+            if (video_active) {
+                // RFB still carries input, clipboard and any outstanding final update.
+            } else if (!fbur_in_flight) {
                 // RFC 6143 §7.5.1 safe point: no FramebufferUpdateRequest is outstanding!
                 if (decision.format_changed) {
                     RfbPixelFormat next_pf = (decision.target_bpp == 16)
@@ -956,12 +1030,60 @@ private:
             }
 
             int poll_ms = (has_pending_ptr || has_pending_wheel) ? 4 : 20;
+            const auto sample_time = AdaptiveQualityController::Clock::now();
+            const uint64_t wheel_age = SteadyMillis() - last_wheel_ms_.load(std::memory_order_acquire);
+            const bool can_prefetch = !video_active && fbur_in_flight && !prefetched && wheel_age < 120 &&
+                !decision.format_changed && !decision.request_full_refresh &&
+                !scroll_retry_sent && !watchdog_nudges && GetQualityMode() == QualityMode::Turbo;
+            if (can_prefetch) {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    sample_time - last_fbur_sent_time).count();
+                poll_ms = std::min(poll_ms, static_cast<int>(std::max<int64_t>(1, 18 - elapsed)));
+            }
+            if (surface.enabled()) {
+                // Wake on publication instead of waiting for the next TCP poll.
+                poll_ms = video_active ? 2 : 6;
+                if (video_active && surface.waitForFrame(has_pending_wheel || has_pending_ptr ? 2 : 6))
+                    poll_ms = 0;
+            }
             int wr = transport_.WaitReadable(poll_ms, &err);
             if (wr < 0) {
                 ReportError(err.empty() ? "Disconnected from Mac" : err, false);
                 return;
             }
             if (wr == 0) {
+                if (video_active) continue;
+                if (can_prefetch && AdaptiveQualityController::Clock::now() - last_fbur_sent_time >=
+                    std::chrono::milliseconds(18)) {
+                    const Rect req = EffectiveRequestRect(cur_w, cur_h);
+                    if (!SendWireFramebufferUpdateRequest(true, req.x, req.y, req.w, req.h, &err)) {
+                        ReportError("Scroll prefetch failed: " + err, false);
+                        return;
+                    }
+                    prefetch_time = AdaptiveQualityController::Clock::now();
+                    prefetched = true;
+                    mirror_perf::record("prefetch",0,mirror_perf::ms(last_fbur_sent_time));
+                    continue;
+                }
+                // Only retry between updates on an empty socket. Never interrupt a
+                // payload or change the normal full-refresh watchdog deadline.
+                const auto now_ms = SteadyMillis();
+                const auto wheel_ms = last_wheel_ms_.load(std::memory_order_acquire);
+                if (fbur_in_flight && !scroll_retry_sent && watchdog_nudges == 0 &&
+                    !decision.format_changed && !decision.request_full_refresh &&
+                    wheel_ms > completed_ms && wheel_ms <= now_ms && now_ms - wheel_ms <= 160 &&
+                    now_ms - completed_ms >= 100 && now_ms - previous_retry_ms >= 500 &&
+                    AdaptiveQualityController::Clock::now() - last_fbur_sent_time >=
+                        std::chrono::milliseconds(100)) {
+                    const Rect req = EffectiveRequestRect(cur_w, cur_h);
+                    if (!SendWireFramebufferUpdateRequest(true, req.x, req.y, req.w, req.h, &err)) {
+                        ReportError("Scroll refresh failed: " + err, false);
+                        return;
+                    }
+                    scroll_retry_sent = true;
+                    previous_retry_ms = now_ms;
+                    mirror_perf::record("retry", 0, now_ms - completed_ms);
+                }
                 continue;
             }
 
@@ -972,6 +1094,12 @@ private:
             }
 
             if (msg_type == 0u) {
+                const auto header_time=mirror_perf::Clock::now();
+                if (scroll_retry_sent) mirror_perf::record("after_retry",0,SteadyMillis()-previous_retry_ms);
+                const double request_ms=mirror_perf::ms(last_fbur_sent_time);
+                read_ms=decode_ms=0;
+                read_bytes=0;
+                uint64_t pixels=0;
                 // FramebufferUpdate
                 uint8_t fbu_hdr[3];
                 if (!transport_.ReadExact(fbu_hdr, 3, &err)) {
@@ -996,15 +1124,19 @@ private:
                         pipe_decision = adaptive_.PeekDecision(
                             AdaptiveQualityController::Clock::now(), current_bpp);
                     }
-                    if (!pipe_decision.format_changed && !pipe_decision.request_full_refresh) {
+                    if (!video_active && !pipe_decision.format_changed && !pipe_decision.request_full_refresh) {
                         Rect req = EffectiveRequestRect(cur_w, cur_h);
                         const bool incremental = !TakeVisibleRefresh(req);
-                        if (!SendWireFramebufferUpdateRequest(incremental, req.x, req.y, req.w, req.h, &err)) {
+                        // Reuse a recent request when the next header arrives quickly.
+                        // The regular stall watchdog covers coalesced requests.
+                        const bool reuse = incremental && prefetched &&
+                            AdaptiveQualityController::Clock::now()-prefetch_time < std::chrono::milliseconds(14);
+                        if (!reuse && !SendWireFramebufferUpdateRequest(incremental, req.x, req.y, req.w, req.h, &err)) {
                             ReportError("Connection lost pipelining FramebufferUpdateRequest: " + err, false);
                             return;
                         }
                         pipelined_next_fbur = true;
-                        pipelined_sent_time = AdaptiveQualityController::Clock::now();
+                        pipelined_sent_time = reuse ? prefetch_time : AdaptiveQualityController::Clock::now();
                     }
                 }
 
@@ -1024,14 +1156,17 @@ private:
                     uint16_t rh = ReadBE16(rect_hdr + 6);
                     int32_t enc = ReadBES32(rect_hdr + 8);
 
+                    if (r == 0) mirror_perf::record("encoding",0,enc,current_bpp);
                     DecodeOutcome outcome = DecodeOutcome::PixelRectUpdated;
                     CursorState new_cursor;
+                    const auto decode_start=mirror_perf::Clock::now();
                     if (!decoder_.DecodeRectangle(rx, ry, rw, rh, enc, reader_fn,
                                                   &outcome, &new_cursor, &err)) {
                         ReportError("RFB decode error: " + err, false);
                         return;
                     }
 
+                    decode_ms+=mirror_perf::ms(decode_start);
                     if (outcome == DecodeOutcome::CursorUpdated) {
                         std::lock_guard<std::mutex> clock(cursor_mutex_);
                         uint64_t next_cgen = cursor_generation_.load(std::memory_order_relaxed) + 1u;
@@ -1039,6 +1174,7 @@ private:
                         cursor_state_ = std::move(new_cursor);
                         cursor_generation_.store(next_cgen, std::memory_order_release);
                     } else if (outcome == DecodeOutcome::DesktopResized) {
+                        mirror_perf::record("size",0,rw,rh);
                         cur_w = rw;
                         cur_h = rh;
                         fb_width_.store(rw, std::memory_order_relaxed);
@@ -1047,12 +1183,16 @@ private:
                         std::lock_guard<std::mutex> qlock(ctrl_mutex_);
                         adaptive_.RequestFullRefresh();
                     } else if (rw > 0 && rh > 0) {
+                        pixels += static_cast<uint64_t>(rw)*rh;
                         frame_rects.push_back(Rect{rx, ry, rw, rh});
                     }
                 }
 
                 const auto completed_now = AdaptiveQualityController::Clock::now();
                 last_fbu_received_time = completed_now;
+                completed_ms = SteadyMillis();
+                scroll_retry_sent = false;
+                prefetched = false;
                 watchdog_nudges = 0;
                 {
                     std::lock_guard<std::mutex> qlock(ctrl_mutex_);
@@ -1066,7 +1206,11 @@ private:
                     last_fbur_sent_time = pipelined_sent_time;
                 }
 
-                if (frame_resized || !frame_rects.empty()) {
+                if (frame_resized) {
+                    std::lock_guard<std::mutex> lock(fb_mutex_);
+                    video_pixels_.clear();
+                }
+                if (frame_resized || (!video_active && !frame_rects.empty())) {
                     uint64_t new_gen = 0;
                     {
                         std::lock_guard<std::mutex> fblock(fb_mutex_);
@@ -1086,6 +1230,9 @@ private:
                         }
                         new_gen = frame_generation_.fetch_add(1, std::memory_order_acq_rel) + 1u;
                     }
+                    mirror_perf::record("area",new_gen,pixels,num_rects);
+                    mirror_perf::record("frame",new_gen,request_ms,mirror_perf::ms(header_time),
+                                        read_ms,decode_ms-read_ms,read_bytes);
                     if (callbacks_.on_frame_updated &&
                         !stop_requested_.load(std::memory_order_acquire)) {
                         callbacks_.on_frame_updated(new_gen);
@@ -1261,12 +1408,15 @@ private:
     mutable std::mutex fb_mutex_;
     std::vector<Rect> dirty_rects_;
     bool fb_resized_ = false;
+    std::vector<uint8_t> video_pixels_;
     std::atomic<uint64_t> frame_generation_{0};
 
     mutable std::mutex cursor_mutex_;
     CursorState cursor_state_{};
     std::atomic<uint64_t> cursor_generation_{0};
 
+    std::deque<AdaptiveQualityController::TimePoint> video_times_;
+    uint64_t video_count_ = 0;
     mutable std::mutex ctrl_mutex_;
     AdaptiveQualityController adaptive_;
     Rect update_region_{};
@@ -1307,6 +1457,12 @@ private:
         }
         return Rect{region.x, region.y, rw, rh};
     }
+
+    static uint64_t SteadyMillis() noexcept {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            AdaptiveQualityController::Clock::now().time_since_epoch()).count());
+    }
+    std::atomic<uint64_t> last_wheel_ms_{0};
 
     void MarkInputActivity() noexcept {
         const auto ms = static_cast<uint64_t>(

@@ -912,6 +912,7 @@ while let line = readLine() {
 // Parse CLI arguments
 #if MIRROR_LEARNING
 umask(0o077)
+runVideoCommandIfRequested()
 runLearningCommands()
 let learner = LearningRuntime()
 var viewerLeases: [Int32: TimeInterval] = [:]

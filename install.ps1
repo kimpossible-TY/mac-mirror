@@ -239,12 +239,22 @@ function Install-MacMirrorViewer {
                         (Get-ChildItem -LiteralPath (Join-Path $ViewerSrcRoot "core_client") -Filter "*.cpp" -File | Select-Object -ExpandProperty FullName),
                         (Get-ChildItem -LiteralPath (Join-Path $ViewerSrcRoot "win_ui") -Filter "*.cpp" -File | Select-Object -ExpandProperty FullName)
                     ) | ForEach-Object { $_ }
+                    $IconObjects = @()
+                    $Windres = Get-Command windres.exe -ErrorAction SilentlyContinue
+                    if ($Windres -and (Test-Path (Join-Path $ViewerSrcRoot "icon.rc"))) {
+                        $IconObj = Join-Path $BuildTemp "icon.o"
+                        Push-Location $ViewerSrcRoot
+                        try {
+                            & $Windres.Source -i icon.rc -O coff -o $IconObj
+                            if ($LASTEXITCODE -eq 0) { $IconObjects += $IconObj }
+                        } finally { Pop-Location }
+                    }
                     & $GxxCmd.Source -std=c++17 -O2 `
                         -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 `
                         "-I$(Join-Path $ViewerSrcRoot 'include')" `
                         "-I$(Join-Path $ViewerSrcRoot 'core_client')" `
                         "-I$(Join-Path $ViewerSrcRoot 'win_ui')" `
-                        @CppFiles $MinizObj `
+                        @CppFiles $MinizObj @IconObjects `
                         -mwindows -static -static-libgcc -static-libstdc++ -s `
                         -ld3d11 -ldxgi -ld2d1 -ldwrite -lws2_32 -lbcrypt -ldwmapi -limm32 -lole32 -lshell32 -lgdi32 -luser32 -luuid `
                         -o $BuiltExe
@@ -356,6 +366,15 @@ function Install-MacMirrorTool {
     }
 
     $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $VideoWorker = Join-Path $InstallDir "mac_mirror_video.py"
+    try {
+        if ($PSScriptRoot -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot "mac_mirror_video.py"))) {
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot "mac_mirror_video.py") -Destination $VideoWorker -Force
+        } elseif ($Update -or !(Test-Path -LiteralPath $VideoWorker)) {
+            Invoke-WebRequest -UseBasicParsing -Uri ($MacMirrorTunnelUrl.Replace("mac_vnc_tunnel.py","mac_mirror_video.py")) -OutFile "$VideoWorker.download"
+            Move-Item -LiteralPath "$VideoWorker.download" -Destination $VideoWorker -Force
+        }
+    } catch { Write-Warning "Optional H.264 worker unavailable. RFB remains available." }
     $ConnectCmd = "@echo off`r`nsetlocal`r`nwhere python >nul 2>nul && (python `"%~dp0mac_vnc_tunnel.py`" --connect %* & exit /b %ERRORLEVEL%)`r`nwhere py >nul 2>nul && (py -3 `"%~dp0mac_vnc_tunnel.py`" --connect %* & exit /b %ERRORLEVEL%)`r`necho Python 3 is required for the Tailscale launcher. Install Python 3 or run mac-mirror-viewer.exe directly.>&2`r`nexit /b 1`r`n"
     $StopCmd = "@echo off`r`nsetlocal`r`nwhere python >nul 2>nul && (python `"%~dp0mac_vnc_tunnel.py`" --stop %* & exit /b %ERRORLEVEL%)`r`nwhere py >nul 2>nul && (py -3 `"%~dp0mac_vnc_tunnel.py`" --stop %* & exit /b %ERRORLEVEL%)`r`necho Python 3 is required for mac-mirror-stop.>&2`r`nexit /b 1`r`n"
     [IO.File]::WriteAllText((Join-Path $InstallDir "mac-mirror.cmd"), $ConnectCmd, $Utf8NoBom)

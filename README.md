@@ -1,10 +1,39 @@
-# mac-mirror
+# Mac Mirror
+
+<img src="assets/MacMirror.png" width="96" alt="Mac Mirror">
 
 **Native ~1.3 MB C++17 / Direct3D 11 macOS Screen Sharing viewer for Windows — zero admin privileges, zero external DLLs, built for TCP-only / UDP-blocked networks.**
 
 Mirror your Mac onto any locked-down or shared Windows PC (lab, campus, office, library) without admin rights, without installing kernel VPN drivers, and without sacrificing visual smoothness over high-latency TCP/DERP relays.
 
 ---
+
+## Optional 1080p H.264 video
+
+The same Windows viewer handles video, keyboard, pointer and audio. The Mac Mirror
+settings app includes a ScreenCaptureKit and VideoToolbox sender. Normal Screen
+Sharing is still required for sign-in, input and fallback.
+
+1. On the Mac, build and install the app from the repository root, then allow
+   screen recording when prompted.
+
+   ```sh
+   bash mac_mirror_helper/build.sh mac_mirror_helper/mac-mirror-helper
+   bash mac_mirror_helper/install_settings.sh mac_mirror_helper/mac-mirror-helper
+   open -n "$HOME/Applications/Mac Mirror.app" --args --authorize-video
+   ```
+
+2. On Windows, install the current launcher and viewer. Run
+   `python -m pip install av==19.2.0` in the launcher's Python environment.
+   Configure OpenSSH for noninteractive login with a verified host key.
+3. Run `mac-mirror --video-ssh my-mac`, replacing `my-mac` with the SSH alias
+   of the **same Mac** selected for Screen Sharing. The two destinations are
+   configured independently. Set `MAC_MIRROR_VIDEO_SSH` for repeat use with
+   a single Mac. Use `mac-mirror --rfb-only` to skip video.
+
+The launcher starts video after sign-in. The Mac's main display and Screen Sharing framebuffer must both be 1920 × 1080 for this mode. It uses a fixed 1920 × 1080 frame
+and targets up to 60 FPS. Actual cadence depends on screen updates, encoding
+and network conditions. If video stops, the viewer falls back to Screen Sharing.
 
 ## Key Features
 
@@ -101,7 +130,7 @@ Download `install.ps1` locally to pass parameters:
 ### Persistent learning and storage
 
 Run `bash mac_mirror_helper/install_launchagent.sh` to install the login helper
-and **mac-mirror 설정** under the current user's Applications folder. Open
+and **Mac Mirror** under the current user's Applications folder. Open
 the settings app, choose a local folder or an external SSD, and enable
 learning. Automatic backup is a separate option. Choose a local Google
 Drive sync folder for backup. Both options are off on a fresh install.
@@ -285,7 +314,7 @@ The embedded weights in `mac_mirror_viewer/win_ui/neural_flow_weights.h` are gen
 
 - **Mac Broker (`mac-mirror-helper`)**: discovers manifests in `~/Library/Application Support/mac-mirror/plugins/<id>/manifest.json` (disabled by default in `plugins-config.json`), manages out-of-process sidecars over a private `0600` Unix socket (`plugin-broker.sock`), strips app bundle IDs into anonymous `scroll_context` ints, and suspends all plugin actions/input transforms during macOS Secure Event Input / password fields.
 - **Multiplexed `5901` (`pv:1`) & Generic D2D UI**: viewers opt in via `plugin_hello` (legacy viewers receive zero plugin messages). Plugins render through four generic D2D primitives (`card`, `badge`, `toast`, `action_bar`) with local countdown rings and 0ms `InputProfile` transforms (key remaps, scroll axis/scale/mode, pointer buttons, Magic Typing / predictive scroll overrides). `Ctrl+Alt+*` remains permanently reserved for viewer hotkeys.
-- **Manage Plugins**: open **mac-mirror 설정 → 플러그인** (or run `mac-mirror-helper --plugins-list` / `--plugin-enable <id>` / `--plugin-disable <id>`).
+- **Manage Plugins**: open **Mac Mirror → 플러그인** (or run `mac-mirror-helper --plugins-list` / `--plugin-enable <id>` / `--plugin-disable <id>`).
 
 ---
 

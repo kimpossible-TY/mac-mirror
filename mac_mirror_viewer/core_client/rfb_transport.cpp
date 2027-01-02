@@ -792,6 +792,13 @@ int RfbTransport::WaitReadable(int timeout_ms, std::string* error_out) {
 }
 
 bool RfbTransport::ReadExact(void* dst, size_t len, std::string* error_out, int idle_timeout_ms) {
+    // Headers and small rectangles often already arrived in the previous recv.
+    if (len && len <= rx_tail_ - rx_head_ && !aborted_.load(std::memory_order_acquire)) {
+        std::memcpy(dst, rx_buf_.data() + rx_head_, len);
+        rx_head_ += len;
+        if (rx_head_ == rx_tail_) rx_head_ = rx_tail_ = 0;
+        return true;
+    }
     auto* out = static_cast<uint8_t*>(dst);
     size_t offset = 0;
     auto last_progress = std::chrono::steady_clock::now();
@@ -845,9 +852,9 @@ bool RfbTransport::ReadExact(void* dst, size_t len, std::string* error_out, int 
             return false;
         }
 
-        // For large contiguous reads (>= 64 KB), read directly into caller's buffer!
+        // For large contiguous reads (>= 16 KB), read directly into caller's buffer!
         size_t remaining = len - offset;
-        if (remaining >= rx_buf_.size()) {
+        if (remaining >= 16 * 1024) {
 #ifdef _WIN32
             int chunk = static_cast<int>(std::min<size_t>(remaining, 1024 * 1024));
             int got = ::recv(static_cast<SOCKET>(s), reinterpret_cast<char*>(out + offset), chunk, 0);

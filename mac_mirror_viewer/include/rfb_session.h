@@ -175,6 +175,7 @@ struct CursorState {
 };
 
 struct SessionStats {
+    bool video_active = false;
     SessionState state = SessionState::Disconnected;
     QualityMode quality_mode = QualityMode::Adaptive;
     uint8_t active_bpp = 32;  // 16 during Turbo/Adaptive-burst, 32 during Sharp/Adaptive-idle

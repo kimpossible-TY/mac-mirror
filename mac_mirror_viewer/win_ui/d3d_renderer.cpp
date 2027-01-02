@@ -1,3 +1,4 @@
+#include "mirror_perf.h"
 #include "d3d_renderer.h"
 
 #ifdef _WIN32
@@ -470,6 +471,7 @@ void D3DRenderer::SyncFramebuffer(RfbSession* session,
 
     std::vector<Rect> dirty_rects;
     bool resized = false;
+    const auto sync_start=mirror_perf::Clock::now();
     FramebufferLock fb = session->LockFramebuffer(&dirty_rects, &resized);
     if (!fb.pixels_bgra || fb.width == 0 || fb.height == 0 || fb.stride_bytes < fb.width * 4u) {
         return;
@@ -507,6 +509,7 @@ void D3DRenderer::SyncFramebuffer(RfbSession* session,
             fb_width_ = fb.width;
             fb_height_ = fb.height;
             uploaded_frame_gen_ = fb.generation;
+    mirror_perf::record("upload",uploaded_frame_gen_,mirror_perf::ms(sync_start));
             prev_fb_bgra_.assign(fb.pixels_bgra, fb.pixels_bgra + expected_bytes);
 #if MAC_MIRROR_HAS_FRAME_INTERPOLATOR
             if (frame_gen_mode != FrameGenMode::Off) {
@@ -659,9 +662,11 @@ void D3DRenderer::SyncFramebuffer(RfbSession* session,
         })) break;
     }
     uploaded_frame_gen_ = fb.generation;
+    mirror_perf::record("upload",uploaded_frame_gen_,mirror_perf::ms(sync_start));
 }
 
 bool D3DRenderer::RenderFrame(const RenderUiState& state, UiHitRegions* out_regions) {
+    const auto render_start=mirror_perf::Clock::now();
     if (!d2d_rt_ || !swap_chain_ || !brush_) return false;
     EnsureTextFormats(state.dpi_scale);
 
@@ -863,7 +868,10 @@ bool D3DRenderer::RenderFrame(const RenderUiState& state, UiHitRegions* out_regi
     }
 
     const UINT sync_interval = is_warp_ ? 0u : 1u;
+    const double draw_ms=mirror_perf::ms(render_start);
+    const auto present_start=mirror_perf::Clock::now();
     HRESULT present_hr = swap_chain_->Present(sync_interval, 0);
+    mirror_perf::record("present",uploaded_frame_gen_,draw_ms,mirror_perf::ms(present_start),present_hr);
     const bool presented = present_hr != DXGI_STATUS_OCCLUDED && SUCCEEDED(present_hr) && SUCCEEDED(hr);
     if (presented && !state.show_modal && frame_bitmap_) scroll_interp_.OnPresented();
     return presented;
@@ -1393,7 +1401,9 @@ void D3DRenderer::DrawFloatingHud(const RenderUiState& state, UiHitRegions* regi
                  RectF{px0, py, px0 + 80.0f * s, py + 20.0f * s},
                  RgbaHex(0xEDF1FA, 1.0f));
     char stat_buf[64] = {};
-    if (state.stats.frames_received > 0) {
+    if (state.stats.video_active) {
+        std::snprintf(stat_buf,sizeof(stat_buf),"H.264  %.0f FPS",state.stats.fps);
+    } else if (state.stats.frames_received > 0) {
         std::snprintf(stat_buf,
                       sizeof(stat_buf),
                       "%.0f FPS \xC2\xB7 %.0f ms",

@@ -3,7 +3,7 @@
 ## 처음 설정하기
 
 1. 저장소 루트에서 `bash mac_mirror_helper/install_launchagent.sh`를 실행합니다. 이미 설치한 맥에서는 재설치할 필요가 없습니다.
-2. Finder에서 `~/Applications/mac-mirror 설정.app`을 엽니다. **앱 전환과 스크롤 패턴 학습**을 켜세요.
+2. Finder에서 `~/Applications/Mac Mirror.app`을 엽니다. **앱 전환과 스크롤 패턴 학습**을 켜세요.
 3. **주 저장소**에 로컬 폴더 또는 외장 SSD의 쓰기 가능한 폴더를 선택합니다. 처음 설치하는 맥의 기본 위치는 `~/Library/Application Support/mac-mirror`입니다.
 4. **암호화된 묶음 자동 백업**을 켜고 Google Drive 동기화 폴더를 선택합니다. 노트북의 기본 경로는 내 드라이브의 `mac-mirror`입니다. **설정 저장**을 누릅니다.
 5. **복구 키 내보내기**로 복구 키를 백업 폴더와 다른 안전한 곳에 보관하세요. 키를 분실하면 암호화된 파일을 복원할 수 없습니다.

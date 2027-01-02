@@ -47,6 +47,8 @@ struct AppOptions {
     bool plugins_enabled = true;
     bool predictive_scroll = true;  // Launch override only. No learned state in UI prefs.
     bool predictive_switch = true;
+    // Session-only Mac display target. Zero follows the local viewport.
+    uint32_t stream_height = 0;
     UiPrefs prefs;
 
     bool cursor_scale_set = false;

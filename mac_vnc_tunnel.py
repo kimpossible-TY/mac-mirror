@@ -757,6 +757,7 @@ def launch_mac_mirror_viewer(
     socks_port: int,
     state_dir: Path,
     extra_args: list[str] | None = None,
+    video_ssh: str = "",
 ) -> subprocess.Popen[Any]:
     socks_endpoint = f"{socks_host}:{socks_port}"
     cmd = [
@@ -771,6 +772,19 @@ def launch_mac_mirror_viewer(
     if extra_args:
         cmd.extend(extra_args)
     state_dir.mkdir(parents=True, exist_ok=True)
+    if video_ssh:
+        if video_ssh.startswith("-") or any(c.isspace() for c in video_ssh):
+            raise ValueError("Expected one SSH host alias")
+        worker = Path(__file__).with_name("mac_mirror_video.py")
+        if worker.is_file() and shutil.which("ssh"):
+            # A fixed capture size prevents virtual-display changes during the stream.
+            cmd.append("--no-match-display")
+            pid_path = state_dir / "mac-mirror-viewer.pid"
+            return spawn_background(
+                [sys.executable, str(worker), video_ssh, str(pid_path), *cmd],
+                log_path=state_dir / "mac-mirror-video.log",
+            )
+        print("Mac Mirror video module or OpenSSH unavailable. Using RFB.", file=sys.stderr)
     proc = spawn_background(cmd, log_path=state_dir / "mac-mirror-viewer.log", gui=True)
     try:
         (state_dir / "mac-mirror-viewer.pid").write_text(f"{proc.pid}\n", encoding="utf-8")
@@ -912,6 +926,7 @@ def cmd_connect(args: argparse.Namespace) -> int:
             socks_port=args.socks_port,
             state_dir=state_dir,
             extra_args=native_extra_args,
+            video_ssh="" if getattr(args, "rfb_only", False) else getattr(args, "video_ssh", ""),
         )
         return 0
 
@@ -1045,6 +1060,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Tailscale userspace SOCKS5 VNC tunnel and one-shot Mac screen mirroring launcher."
     )
+    parser.add_argument("--video-ssh", default=os.getenv("MAC_MIRROR_VIDEO_SSH", ""),
+                        help="Trusted SSH alias of the same Mac for optional 1080p H.264 video.")
+    parser.add_argument("--rfb-only", action="store_true", help="Disable the optional video channel.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--connect",

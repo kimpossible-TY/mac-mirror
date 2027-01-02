@@ -31,6 +31,7 @@ class TestAudioBridgeAndDriver(unittest.TestCase):
                 "5912",
                 "--no-speaker",
                 "--no-mic",
+                "--video-ssh", "test-mac",
             ]
         )
         captured: dict[str, object] = {}
@@ -43,7 +44,9 @@ class TestAudioBridgeAndDriver(unittest.TestCase):
             socks_port: int,
             state_dir: Path,
             extra_args: list[str] | None = None,
+            video_ssh: str = "",
         ) -> object:
+            captured["video_ssh"] = video_ssh
             captured["extra_args"] = list(extra_args or [])
             return mock.MagicMock()
 
@@ -57,6 +60,7 @@ class TestAudioBridgeAndDriver(unittest.TestCase):
             rc = mvt.cmd_connect(args)
 
         self.assertEqual(rc, 0)
+        self.assertEqual(captured["video_ssh"], "test-mac")
         extra = captured["extra_args"]
         self.assertIn("--audio-port", extra)
         self.assertIn("5912", extra)

@@ -436,6 +436,14 @@ bool ParseCommandLineArgs(const std::vector<std::string>& args, AppOptions* opti
         } else if (flag == "--no-mic") {
             options->prefs.mic_enabled = false;
             options->mic_set = true;
+        } else if (flag == "--stream-height") {
+            std::string value;
+            if (!consume_value(&value)) return false;
+            if (value != "540" && value != "720" && value != "900" && value != "1080") {
+                options->error_message = "Expected --stream-height 540, 720, 900 or 1080";
+                return false;
+            }
+            options->stream_height = static_cast<uint32_t>(std::stoi(value));
         } else if (flag == "--match-display") {
             options->prefs.match_display = true;
             options->match_display_set = true;
@@ -580,6 +588,7 @@ std::string FormatUsageText() {
            "  --no-plugins               Disable opt-in pv:1 plugin overlays and input profiles\n"
            "  --speaker / --no-speaker   Enable or mute Mac speaker playback on Windows (default: on)\n"
            "  --mic / --no-mic           Enable or mute Windows microphone forwarding to Mac (default: on)\n"
+           "  --stream-height <N>        Mac virtual display height 540/720/900/1080 (16:9, requires helper)\n"
            "  --match-display            Match Mac virtual display to Windows screen size (default: on)\n"
            "  --no-match-display         Keep existing Mac display resolution without virtual display\n"
            "  --auto-user <username>     Automated test username (in-memory only)\n"

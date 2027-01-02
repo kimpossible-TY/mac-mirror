@@ -1,3 +1,4 @@
+#include "mirror_perf.h"
 #include "viewer_app.h"
 
 #ifdef _WIN32
@@ -148,7 +149,10 @@ bool ViewerApp::CreateMainWindow(HINSTANCE hinstance) {
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = &ViewerApp::StaticWndProc;
     wc.hInstance = hinstance;
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIcon = LoadIconW(hinstance, MAKEINTRESOURCEW(101));
+    if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIconSm = static_cast<HICON>(LoadImageW(hinstance, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;  // Prevent GDI background erase flicker over D3D11 SwapChain
     wc.lpszClassName = kWindowClassName;
@@ -373,6 +377,7 @@ void ViewerApp::RecomputeActiveDisplayCrop(uint32_t fb_w, uint32_t fb_h) {
     if (next_crop.x != active_display_crop_.x || next_crop.y != active_display_crop_.y ||
         next_crop.w != active_display_crop_.w || next_crop.h != active_display_crop_.h) {
         active_display_crop_ = next_crop;
+        mirror_perf::record("crop",0,next_crop.w,next_crop.h,fb_w,fb_h);
         renderer_.ResetScrollAnimation();
         renderer_.ResetAppSwitch();
         if (session_) {
@@ -447,7 +452,12 @@ void ViewerApp::SyncDesiredDisplayToHelper(uint64_t now_ms, uint64_t helper_epoc
     }
     target_w = std::clamp<uint32_t>(target_w, 640u, 5120u) & ~1u;
     target_h = std::clamp<uint32_t>(target_h, 480u, 2880u) & ~1u;
-    const int target_scale = (dpi_scale_ >= 1.5f) ? 2 : 1;
+    int target_scale = (dpi_scale_ >= 1.5f) ? 2 : 1;
+    if (options_.stream_height != 0) {
+        target_h = options_.stream_height;
+        target_w = target_h * 16 / 9;
+        target_scale = 1;
+    }
 
     const bool epoch_changed = (helper_epoch != 0 && helper_epoch != last_sent_display_epoch_);
     const bool size_changed =
@@ -464,6 +474,7 @@ void ViewerApp::SyncDesiredDisplayToHelper(uint64_t now_ms, uint64_t helper_epoc
     }
 
     if (helper_client_.SendSetDisplay(target_w, target_h, target_scale)) {
+        mirror_perf::record("display_request",0,target_w,target_h,target_scale);
         last_sent_display_w_ = target_w;
         last_sent_display_h_ = target_h;
         last_sent_display_scale_ = target_scale;
@@ -1872,6 +1883,7 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
         }
 
         case WM_MOUSEWHEEL: {
+            mirror_perf::record("wheel");
             POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
             ScreenToClient(hwnd_, &pt);
             HandleRemoteMouseWheel(

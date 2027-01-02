@@ -21,4 +21,4 @@ clang "${clang_sdk_args[@]}" -fobjc-arc -O2 -c VirtualDisplayBridge.m -o "$dir/V
 swiftc "${sdk_args[@]}" -O -D MIRROR_LEARNING -import-objc-header VirtualDisplayBridge.h \
     "$dir/main.swift" AudioBridge.swift LearningStore.swift Personalization.swift \
     LearningRuntime.swift PluginStore.swift PluginBroker.swift Settings.swift \
-    VirtualDisplayManager.swift "$dir/VirtualDisplayBridge.o" -o "$target"
+    VirtualDisplayManager.swift VideoSender.swift "$dir/VirtualDisplayBridge.o" -o "$target"
