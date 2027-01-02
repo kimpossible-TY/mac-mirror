@@ -264,6 +264,7 @@ void ViewerApp::ApplyWindowMode(bool fullscreen, bool initial_show) {
     }
 
     options_.prefs.fullscreen = fullscreen;
+    last_window_resize_ms_ = NowMs();
     needs_render_ = true;
 }
 
@@ -415,6 +416,58 @@ void ViewerApp::SyncRemoteDisplays(const RemoteTextContext& helper_snap, uint32_
         last_display_ctx_.displays = helper_snap.displays;
 
         RecomputeActiveDisplayCrop(fb_w, fb_h);
+    }
+}
+
+void ViewerApp::SyncDesiredDisplayToHelper(uint64_t now_ms, uint64_t helper_epoch, bool force) {
+    if (!hwnd_ || !options_.prefs.match_display || !helper_client_.IsConnected() || IsIconic(hwnd_)) {
+        return;
+    }
+
+    uint32_t target_w = 0;
+    uint32_t target_h = 0;
+    if (options_.prefs.fullscreen) {
+        HMONITOR hmon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi = {};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(hmon, &mi)) {
+            target_w = static_cast<uint32_t>(std::max<LONG>(0, mi.rcMonitor.right - mi.rcMonitor.left));
+            target_h = static_cast<uint32_t>(std::max<LONG>(0, mi.rcMonitor.bottom - mi.rcMonitor.top));
+        }
+    }
+    if (target_w == 0 || target_h == 0) {
+        RECT cr = {};
+        if (GetClientRect(hwnd_, &cr)) {
+            target_w = static_cast<uint32_t>(std::max<LONG>(0, cr.right - cr.left));
+            target_h = static_cast<uint32_t>(std::max<LONG>(0, cr.bottom - cr.top));
+        }
+    }
+    if (target_w < 640u || target_h < 480u) {
+        return;
+    }
+    target_w = std::clamp<uint32_t>(target_w, 640u, 5120u) & ~1u;
+    target_h = std::clamp<uint32_t>(target_h, 480u, 2880u) & ~1u;
+    const int target_scale = (dpi_scale_ >= 1.5f) ? 2 : 1;
+
+    const bool epoch_changed = (helper_epoch != 0 && helper_epoch != last_sent_display_epoch_);
+    const bool size_changed =
+        (target_w != last_sent_display_w_) ||
+        (target_h != last_sent_display_h_) ||
+        (target_scale != last_sent_display_scale_);
+
+    if (!force && !epoch_changed && !size_changed) {
+        return;
+    }
+    if (!force && !epoch_changed && last_window_resize_ms_ != 0 &&
+        now_ms >= last_window_resize_ms_ && (now_ms - last_window_resize_ms_) < 350u) {
+        return;
+    }
+
+    if (helper_client_.SendSetDisplay(target_w, target_h, target_scale)) {
+        last_sent_display_w_ = target_w;
+        last_sent_display_h_ = target_h;
+        last_sent_display_scale_ = target_scale;
+        last_sent_display_epoch_ = helper_epoch;
     }
 }
 
@@ -682,7 +735,14 @@ void ViewerApp::StopSession() {
     ReleaseAllPluginInputs();
     helper_client_.SetPluginMessageCallback(nullptr);
     helper_client_.SetClipboardCallback(nullptr);
+    if (options_.prefs.match_display) {
+        (void)helper_client_.SendClearDisplay();
+    }
     helper_client_.Stop();
+    last_sent_display_w_ = 0;
+    last_sent_display_h_ = 0;
+    last_sent_display_scale_ = 0;
+    last_sent_display_epoch_ = 0;
     {
         std::lock_guard<std::mutex> lk(plugin_msg_mutex_);
         pending_plugin_msgs_.clear();
@@ -1349,6 +1409,7 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
             if (w > 0 && h > 0 && wparam != SIZE_MINIMIZED) {
                 dpi_scale_ = QueryWindowDpiScale(hwnd_);
                 renderer_.Resize(w, h, dpi_scale_);
+                last_window_resize_ms_ = NowMs();
                 if (!mouse_initialized_) {
                     mouse_x_ = static_cast<float>(w) * 0.52f;
                     mouse_y_ = static_cast<float>(h) * 0.54f;
@@ -1360,6 +1421,7 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
 
         case WM_DPICHANGED: {
             dpi_scale_ = static_cast<float>(HIWORD(wparam)) / 96.0f;
+            last_window_resize_ms_ = NowMs();
             const auto* suggested = reinterpret_cast<const RECT*>(lparam);
             if (suggested && !options_.prefs.fullscreen) {
                 SetWindowPos(hwnd_,
@@ -2215,6 +2277,9 @@ void ViewerApp::UpdateAnimationsAndTimers(uint64_t now_ms) {
             needs_render_ = true;
         }
         SyncRemoteDisplays(helper_snap, renderer_.remote_fb_width(), renderer_.remote_fb_height());
+        if (helper_snap.connected) {
+            SyncDesiredDisplayToHelper(now_ms, helper_snap.connection_epoch, false);
+        }
         if (options_.predictive_switch) {
             const auto helper_now = TextHelperClient::SteadyNowMs();
             if (GetFocus() == hwnd_ && !IsIconic(hwnd_) && session_->GetState() == SessionState::Connected &&

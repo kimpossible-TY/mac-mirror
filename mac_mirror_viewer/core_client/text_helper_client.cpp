@@ -628,6 +628,31 @@ bool TextHelperClient::SendClipboardUtf8(const std::string& utf8_text) {
     return transport_.SendAll(cmd.data(), cmd.size());
 }
 
+bool TextHelperClient::SendSetDisplay(uint32_t pixel_w, uint32_t pixel_h, int scale) {
+    if (!connected_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (pixel_w == 0 || pixel_h == 0) {
+        return false;
+    }
+    const uint32_t cw = std::clamp<uint32_t>(pixel_w, 640u, 5120u) & ~1u;
+    const uint32_t ch = std::clamp<uint32_t>(pixel_h, 480u, 2880u) & ~1u;
+    const int cs = (scale >= 2) ? 2 : 1;
+    const std::string cmd =
+        "{\"cmd\":\"set_display\",\"w\":" + std::to_string(cw) +
+        ",\"h\":" + std::to_string(ch) +
+        ",\"scale\":" + std::to_string(cs) + "}\n";
+    return transport_.SendAll(cmd.data(), cmd.size());
+}
+
+bool TextHelperClient::SendClearDisplay() {
+    if (!connected_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    static constexpr char kCmd[] = "{\"cmd\":\"clear_display\"}\n";
+    return transport_.SendAll(kCmd, sizeof(kCmd) - 1u);
+}
+
 RemoteTextContext TextHelperClient::GetSnapshot(uint64_t max_age_ms) const {
     RemoteTextContext snap{};
     {

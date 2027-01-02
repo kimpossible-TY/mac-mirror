@@ -3313,6 +3313,24 @@ void TestMagicTypingOverlayAndKeyQueue() {
         AppOptions opts2{};
         CHECK_TRUE(ParseCommandLineArgs({"--magic-typing", "--no-helper"}, &opts2));
         CHECK_TRUE(opts2.prefs.magic_typing && opts2.magic_typing_set && !opts2.helper_enabled);
+
+        // match_display CLI & ui-prefs.json round-trip
+        UiPrefs md_prefs{};
+        CHECK_TRUE(md_prefs.match_display);
+        md_prefs.match_display = false;
+        const std::string md_json = SerializeUiPrefsJson(md_prefs);
+        CHECK_TRUE(md_json.find("\"match_display\": false") != std::string::npos);
+        UiPrefs md_parsed{};
+        CHECK_TRUE(ParseUiPrefsJson(md_json, &md_parsed));
+        CHECK_TRUE(!md_parsed.match_display);
+
+        AppOptions md_opts{};
+        CHECK_TRUE(ParseCommandLineArgs({"--no-match-display"}, &md_opts));
+        CHECK_TRUE(!md_opts.prefs.match_display && md_opts.match_display_set);
+
+        AppOptions md_opts2{};
+        CHECK_TRUE(ParseCommandLineArgs({"--match-display"}, &md_opts2));
+        CHECK_TRUE(md_opts2.prefs.match_display && md_opts2.match_display_set);
     }
 
 #ifndef _WIN32

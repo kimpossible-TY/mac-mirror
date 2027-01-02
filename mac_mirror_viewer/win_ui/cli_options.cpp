@@ -133,7 +133,8 @@ std::string SerializeUiPrefsJson(const UiPrefs& prefs) {
         << "  \"swap_ctrl_cmd\": " << (prefs.swap_ctrl_cmd ? "true" : "false") << ",\n"
         << "  \"magic_typing\": " << (prefs.magic_typing ? "true" : "false") << ",\n"
         << "  \"speaker_enabled\": " << (prefs.speaker_enabled ? "true" : "false") << ",\n"
-        << "  \"mic_enabled\": " << (prefs.mic_enabled ? "true" : "false") << "\n"
+        << "  \"mic_enabled\": " << (prefs.mic_enabled ? "true" : "false") << ",\n"
+        << "  \"match_display\": " << (prefs.match_display ? "true" : "false") << "\n"
         << "}\n";
     return oss.str();
 }
@@ -223,6 +224,15 @@ bool ParseUiPrefsJson(const std::string& json_text, UiPrefs* out_prefs) {
             parsed.mic_enabled = true;
         } else if (json_text.compare(mic_pos, 5, "false") == 0) {
             parsed.mic_enabled = false;
+        }
+    }
+
+    size_t md_pos = FindJsonKeyColon(json_text, "match_display");
+    if (md_pos != std::string::npos) {
+        if (json_text.compare(md_pos, 4, "true") == 0) {
+            parsed.match_display = true;
+        } else if (json_text.compare(md_pos, 5, "false") == 0) {
+            parsed.match_display = false;
         }
     }
 
@@ -426,6 +436,12 @@ bool ParseCommandLineArgs(const std::vector<std::string>& args, AppOptions* opti
         } else if (flag == "--no-mic") {
             options->prefs.mic_enabled = false;
             options->mic_set = true;
+        } else if (flag == "--match-display") {
+            options->prefs.match_display = true;
+            options->match_display_set = true;
+        } else if (flag == "--no-match-display") {
+            options->prefs.match_display = false;
+            options->match_display_set = true;
         } else if (flag == "--host") {
             std::string val;
             if (!consume_value(&val)) return false;
@@ -564,6 +580,8 @@ std::string FormatUsageText() {
            "  --no-plugins               Disable opt-in pv:1 plugin overlays and input profiles\n"
            "  --speaker / --no-speaker   Enable or mute Mac speaker playback on Windows (default: on)\n"
            "  --mic / --no-mic           Enable or mute Windows microphone forwarding to Mac (default: on)\n"
+           "  --match-display            Match Mac virtual display to Windows screen size (default: on)\n"
+           "  --no-match-display         Keep existing Mac display resolution without virtual display\n"
            "  --auto-user <username>     Automated test username (in-memory only)\n"
            "  --auto-pass-env <ENV>      Read automated test password from ENV (in-memory only)\n"
            "  -h, --help                 Show this help message\n";

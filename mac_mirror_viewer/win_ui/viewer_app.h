@@ -64,6 +64,7 @@ private:
     void CycleFrameGenMode();
     void SyncRemoteDisplays(const RemoteTextContext& helper_snap, uint32_t fb_w, uint32_t fb_h);
     void RecomputeActiveDisplayCrop(uint32_t fb_w, uint32_t fb_h);
+    void SyncDesiredDisplayToHelper(uint64_t now_ms, uint64_t helper_epoch, bool force);
     void ToggleMagicTyping();
     void ToggleSwapCtrlCmd();
     void ToggleSpeaker();
@@ -150,6 +151,13 @@ private:
     Rect active_display_crop_{};
     uint32_t last_crop_fb_w_ = 0;
     uint32_t last_crop_fb_h_ = 0;
+
+    // Virtual display matching state (viewer -> mac-mirror-helper)
+    uint32_t last_sent_display_w_ = 0;
+    uint32_t last_sent_display_h_ = 0;
+    int last_sent_display_scale_ = 0;
+    uint64_t last_sent_display_epoch_ = 0;
+    uint64_t last_window_resize_ms_ = 0;
 
     // Cross-thread session status / error synchronization
     std::mutex event_mutex_;

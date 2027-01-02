@@ -33,6 +33,7 @@ struct UiPrefs {
     bool magic_typing = true;
     bool speaker_enabled = true;
     bool mic_enabled = true;
+    bool match_display = true;
 };
 
 struct AppOptions {
@@ -57,6 +58,7 @@ struct AppOptions {
     bool magic_typing_set = false;
     bool speaker_set = false;
     bool mic_set = false;
+    bool match_display_set = false;
 
     // Automated test hooks (in-memory only, never persisted to disk).
     std::string auto_user;

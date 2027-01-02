@@ -234,6 +234,23 @@ final class AccessibilityInspector {
         "AXComboBox",
         "AXSearchField",
     ]
+    var virtualDisplayScaleProvider: ((CGDirectDisplayID) -> Double?)? = nil
+
+    private func queryDisplayScale(_ did: CGDirectDisplayID, fallbackMap: [CGDirectDisplayID: Double]) -> Double {
+        if let vdScale = virtualDisplayScaleProvider?(did), vdScale >= 0.5 && vdScale <= 4.0 {
+            return vdScale
+        }
+        if let mode = CGDisplayCopyDisplayMode(did), mode.width > 0 && mode.pixelWidth > 0 {
+            let ratio = Double(mode.pixelWidth) / Double(mode.width)
+            if ratio >= 0.5 && ratio <= 4.0 {
+                return ratio
+            }
+        }
+        if let mapped = fallbackMap[did], mapped >= 0.5 && mapped <= 4.0 {
+            return mapped
+        }
+        return 1.0
+    }
 
     private func queryActiveDisplays() -> ([DisplayPayload], Double, Double, Double, Double) {
         let mainDisplay = CGMainDisplayID()
@@ -266,7 +283,7 @@ final class AccessibilityInspector {
                 payload.y = Double(b.origin.y)
                 payload.w = Double(b.size.width)
                 payload.h = Double(b.size.height)
-                payload.scale = scaleById[did] ?? 1.0
+                payload.scale = queryDisplayScale(did, fallbackMap: scaleById)
                 payload.isMain = (did == mainDisplay)
                 result.append(payload)
             }
@@ -280,7 +297,7 @@ final class AccessibilityInspector {
             payload.y = Double(b.origin.y)
             payload.w = max(1.0, Double(b.size.width))
             payload.h = max(1.0, Double(b.size.height))
-            payload.scale = scaleById[mainDisplay] ?? Double(NSScreen.screens.first?.backingScaleFactor ?? 1.0)
+            payload.scale = queryDisplayScale(mainDisplay, fallbackMap: scaleById)
             payload.isMain = true
             result.append(payload)
         }
@@ -1071,6 +1088,8 @@ if !AXIsProcessTrusted() {
 }
 fputs("mac-mirror-helper listening on \(bindHost):\(port) (Tailscale/LAN/localhost)\n", stderr)
 
+let virtualDisplayManager = VirtualDisplayManager()
+inspector.virtualDisplayScaleProvider = { virtualDisplayManager.backingScale(for: $0) }
 var audioBridge: AudioBridgeServer? = nil
 let pluginBroker = PluginBroker()
 _ = pluginBroker.start()
@@ -1091,6 +1110,7 @@ if audioEnabled && audioPort != port {
 for sig in [SIGTERM, SIGINT] {
     let src = DispatchSource.makeSignalSource(signal: sig, queue: DispatchQueue.global(qos: .userInteractive))
     src.setEventHandler {
+        _ = virtualDisplayManager.releaseAll()
         pluginBroker.shutdown()
         audioBridge?.shutdown()
         Darwin.exit(0)
@@ -1305,6 +1325,23 @@ func handleClientCommandLine(_ line: String,
         }
         return false
     }
+    if line.contains("\"set_display\"") {
+        if let w = extractJsonInt(line, key: "w"),
+           let h = extractJsonInt(line, key: "h"),
+           w > 0 && h > 0 {
+            let scale = extractJsonInt(line, key: "scale") ?? 1
+            if virtualDisplayManager.requestDisplay(pixelW: w, pixelH: h, scale: scale, socket: socket) {
+                return true
+            }
+        }
+        return false
+    }
+    if line.contains("\"clear_display\"") {
+        if virtualDisplayManager.releaseDisplay(socket: socket) {
+            return true
+        }
+        return false
+    }
     return false
 }
 
@@ -1416,6 +1453,7 @@ while true {
             Darwin.close(cfd)
             clientReadBuffers.removeValue(forKey: cfd)
             pluginSubscribedClients.remove(cfd)
+            _ = virtualDisplayManager.releaseDisplay(socket: cfd)
         } else {
             aliveClients.append(cfd)
         }
@@ -1423,6 +1461,7 @@ while true {
     clients = aliveClients
 
     if clients.isEmpty {
+        _ = virtualDisplayManager.releaseAll()
         lastSnap = nil
         continue
     }
@@ -1487,12 +1526,14 @@ while true {
                 Darwin.close(cfd)
                 clientReadBuffers.removeValue(forKey: cfd)
                 pluginSubscribedClients.remove(cfd)
+                _ = virtualDisplayManager.releaseDisplay(socket: cfd)
             }
         }
         clients = nextAlive
     }
 
     if clients.isEmpty {
+        _ = virtualDisplayManager.releaseAll()
         lastSnap = nil
         continue
     }

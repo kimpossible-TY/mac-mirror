@@ -147,6 +147,12 @@ public:
     // Returns true if transmitted over an active helper connection, false to fall back to RFB ClientCutText.
     bool SendClipboardUtf8(const std::string& utf8_text);
 
+    // Requests mac-mirror-helper to match a virtual display to the Windows viewer's pixel size.
+    bool SendSetDisplay(uint32_t pixel_w, uint32_t pixel_h, int scale = 1);
+
+    // Requests mac-mirror-helper to release any virtual display created for this viewer.
+    bool SendClearDisplay();
+
     // Returns a thread-safe snapshot of the latest context.
     // Marks `connected = false` if disconnected or stale (> max_age_ms).
     RemoteTextContext GetSnapshot(uint64_t max_age_ms = 3500u) const;
