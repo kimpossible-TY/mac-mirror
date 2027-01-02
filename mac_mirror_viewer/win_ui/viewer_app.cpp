@@ -2506,6 +2506,13 @@ int ViewerApp::Run(HINSTANCE hinstance) {
         const uint64_t now_ms = NowMs();
         UpdateAnimationsAndTimers(now_ms);
 
+        // Keep receiving into the latest framebuffer, but avoid queuing GPU
+        // uploads while the minimized swap chain cannot present. WM_SIZE
+        // requests a redraw with the newest frame when the window returns.
+        if (IsIconic(hwnd_)) {
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, 100, QS_ALLINPUT);
+            continue;
+        }
         if (needs_render_) {
             // On software WARP adapter, cap redraws to ~60Hz (16ms) so RFB decode gets full CPU headroom.
             if (renderer_.is_warp_driver() && now_ms - last_present_ms_ < 15u) {
