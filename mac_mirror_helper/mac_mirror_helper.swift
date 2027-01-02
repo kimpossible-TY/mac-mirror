@@ -1345,7 +1345,7 @@ func handleClientCommandLine(_ line: String,
     return false
 }
 
-while true {
+func serveIteration() {
 #if MIRROR_LEARNING
     let uptime = ProcessInfo.processInfo.systemUptime
     viewerLeases = viewerLeases.filter { clients.contains($0.key) && $0.value > uptime }
@@ -1402,7 +1402,7 @@ while true {
         var pfds = [pollfd(fd: listenFd, events: Int16(POLLIN), revents: 0)]
         pfds.append(contentsOf: pluginBroker.pollFds())
         _ = Darwin.poll(&pfds, nfds_t(pfds.count), 200)
-        continue
+        return
     }
 
     // Drain any incoming commands (e.g. toggle_lang, scroll, set_clipboard) non-blockingly.
@@ -1463,7 +1463,7 @@ while true {
     if clients.isEmpty {
         _ = virtualDisplayManager.releaseAll()
         lastSnap = nil
-        continue
+        return
     }
 
     if inspector.enforcePendingLanguageSwitch() {
@@ -1535,7 +1535,7 @@ while true {
     if clients.isEmpty {
         _ = virtualDisplayManager.releaseAll()
         lastSnap = nil
-        continue
+        return
     }
 
     // Wait up to 30ms for AX/language polling, but wake up IMMEDIATELY (<0.1ms)
@@ -1548,5 +1548,10 @@ while true {
     }
     pfds.append(contentsOf: pluginBroker.pollFds())
     _ = Darwin.poll(&pfds, nfds_t(pfds.count), 30)
+}
+
+while true {
+    // The command-line server has no AppKit event loop to drain temporary objects.
+    autoreleasepool(invoking: serveIteration)
 }
 #endif

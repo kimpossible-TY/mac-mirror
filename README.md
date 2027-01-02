@@ -279,21 +279,13 @@ The embedded weights in `mac_mirror_viewer/win_ui/neural_flow_weights.h` are gen
 
 ---
 
-## App Plugins (`pv:1`) & Freefall Bridge
+## App Plugins (`pv:1`)
 
 `mac-mirror` supports opt-in per-app extensions without rebuilding or redistributing the ~1.3 MB zero-DLL Windows viewer:
 
 - **Mac Broker (`mac-mirror-helper`)**: discovers manifests in `~/Library/Application Support/mac-mirror/plugins/<id>/manifest.json` (disabled by default in `plugins-config.json`), manages out-of-process sidecars over a private `0600` Unix socket (`plugin-broker.sock`), strips app bundle IDs into anonymous `scroll_context` ints, and suspends all plugin actions/input transforms during macOS Secure Event Input / password fields.
 - **Multiplexed `5901` (`pv:1`) & Generic D2D UI**: viewers opt in via `plugin_hello` (legacy viewers receive zero plugin messages). Plugins render through four generic D2D primitives (`card`, `badge`, `toast`, `action_bar`) with local countdown rings and 0ms `InputProfile` transforms (key remaps, scroll axis/scale/mode, pointer buttons, Magic Typing / predictive scroll overrides). `Ctrl+Alt+*` remains permanently reserved for viewer hotkeys.
 - **Manage Plugins**: open **mac-mirror 설정 → 플러그인** (or run `mac-mirror-helper --plugins-list` / `--plugin-enable <id>` / `--plugin-disable <id>`).
-
-### Install the Freefall Confirmation Bridge Plugin
-
-`Freefall.app` hides its `ConfirmPill` overlay from Screen Sharing (`kCGWindowSharingNone`), so this sidecar reads its Accessibility tree (`"Do it now"` / `"Cancel"`), displays an interactive viewer confirmation `card` + status `badge`, and enforces Freefall's `0.5 s` settle window before invoking the AX action:
-
-```bash
-./plugins/freefall/install.sh --enable
-```
 
 ---
 

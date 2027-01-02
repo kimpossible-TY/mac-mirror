@@ -3658,19 +3658,19 @@ void TestWarpPluginOverlays(ID3D11Device* device, ID3D11DeviceContext* context) 
     PluginStateStore store;
     PluginMessage m_card{}, m_badge{}, m_toast{}, m_bar{};
     CHECK_TRUE(ParsePluginMessageJson(
-        "{\"pv\":1,\"type\":\"plugin.ui.upsert\",\"plugin\":\"freefall\",\"id\":\"c1\","
+        "{\"pv\":1,\"type\":\"plugin.ui.upsert\",\"plugin\":\"demo\",\"id\":\"c1\","
         "\"surface\":\"card\",\"anchor\":\"top_center\",\"severity\":\"warn\","
-        "\"title\":\"Freefall 확인 필요\",\"body\":\"press cmd+q (close app)\","
+        "\"title\":\"Demo 확인 필요\",\"body\":\"press cmd+q (close app)\","
         "\"remaining_ms\":50000,\"total_ms\":60000,"
         "\"actions\":[{\"id\":\"approve\",\"label\":\"Do it now\",\"shortcut\":\"Enter\",\"style\":\"primary\"},"
         "{\"id\":\"cancel\",\"label\":\"Cancel\",\"shortcut\":\"Esc\",\"style\":\"danger\"}]}",
         1000u, &m_card));
     CHECK_TRUE(ParsePluginMessageJson(
-        "{\"pv\":1,\"type\":\"plugin.ui.upsert\",\"plugin\":\"freefall\",\"id\":\"b1\","
-        "\"surface\":\"badge\",\"anchor\":\"top_right\",\"title\":\"Freefall · Waiting for you\",\"dot_color\":\"#F59E0B\"}",
+        "{\"pv\":1,\"type\":\"plugin.ui.upsert\",\"plugin\":\"demo\",\"id\":\"b1\","
+        "\"surface\":\"badge\",\"anchor\":\"top_right\",\"title\":\"Demo · Waiting for you\",\"dot_color\":\"#F59E0B\"}",
         1000u, &m_badge));
     CHECK_TRUE(ParsePluginMessageJson(
-        "{\"pv\":1,\"type\":\"plugin.ui.upsert\",\"plugin\":\"freefall\",\"id\":\"t1\","
+        "{\"pv\":1,\"type\":\"plugin.ui.upsert\",\"plugin\":\"demo\",\"id\":\"t1\","
         "\"surface\":\"toast\",\"title\":\"Toast notice\",\"ttl_ms\":4000}",
         1000u, &m_toast));
     CHECK_TRUE(ParsePluginMessageJson(
@@ -3732,12 +3732,12 @@ void TestWarpPluginOverlays(ID3D11Device* device, ID3D11DeviceContext* context) 
     bool found_card_body = false;
     for (const auto& hit : hits_t1) {
         CHECK_TRUE(!hit.rect.empty());
-        if (hit.plugin_id == "freefall" && hit.is_surface_body && hit.surface_id == "c1") {
+        if (hit.plugin_id == "demo" && hit.is_surface_body && hit.surface_id == "c1") {
             card_rect = hit.rect;
             found_card_body = true;
         }
-        if (hit.plugin_id == "freefall" && hit.action_id == "approve") found_approve = true;
-        if (hit.plugin_id == "freefall" && hit.action_id == "cancel") found_cancel = true;
+        if (hit.plugin_id == "demo" && hit.action_id == "approve") found_approve = true;
+        if (hit.plugin_id == "demo" && hit.action_id == "cancel") found_cancel = true;
         if (hit.plugin_id == "pocket" && hit.action_id == "z1") found_z1 = true;
         uint32_t drawn = 0;
         const uint32_t x0 = static_cast<uint32_t>(std::clamp(hit.rect.left, 0.0f, static_cast<float>(w - 1)));
@@ -4115,7 +4115,7 @@ void TestPluginProtocolAndStateStore() {
     PluginMessage msg{};
     RemoteTextContext legacy_ctx{};
     const std::string card_line =
-        "{\"pv\":1,\"type\":\"plugin.ui.upsert\",\"plugin\":\"freefall\",\"id\":\"c1\","
+        "{\"pv\":1,\"type\":\"plugin.ui.upsert\",\"plugin\":\"demo\",\"id\":\"c1\","
         "\"surface\":\"card\",\"anchor\":\"top_center\",\"severity\":\"warn\","
         "\"title\":\"Confirm\",\"body\":\"press cmd+q\","
         "\"remaining_ms\":10000,\"total_ms\":60000,"
@@ -4124,7 +4124,7 @@ void TestPluginProtocolAndStateStore() {
     CHECK_TRUE(ParsePluginMessageJson(card_line, 1000u, &msg));
     CHECK_TRUE(!ParseRemoteTextContextJson(card_line, &legacy_ctx));
     // Reject mixed line containing both "v" and "pv"
-    const std::string mixed_line = "{\"v\":1,\"pv\":1,\"type\":\"plugin.ui.clear\",\"plugin\":\"freefall\"}";
+    const std::string mixed_line = "{\"v\":1,\"pv\":1,\"type\":\"plugin.ui.clear\",\"plugin\":\"demo\"}";
     CHECK_TRUE(!ParsePluginMessageJson(mixed_line, 1000u, &msg));
 
     // 4. PluginStateStore lifecycle, countdown, shortcuts & secure suppression
@@ -4137,7 +4137,7 @@ void TestPluginProtocolAndStateStore() {
 
     PluginStateStore::ShortcutMatch sm{};
     CHECK_TRUE(store.MatchSurfaceShortcut(0x0D, false, false, false, false, false, &sm));
-    CHECK_EQ(sm.plugin_id, std::string("freefall"));
+    CHECK_EQ(sm.plugin_id, std::string("demo"));
     CHECK_EQ(sm.action_id, std::string("approve"));
     // Secure input suppresses shortcut matching
     CHECK_TRUE(!store.MatchSurfaceShortcut(0x0D, false, false, false, false, true, &sm));
@@ -4147,7 +4147,7 @@ void TestPluginProtocolAndStateStore() {
     // Toast expiry
     PluginMessage toast_msg{};
     CHECK_TRUE(ParsePluginMessageJson(
-        "{\"pv\":1,\"type\":\"plugin.ui.upsert\",\"plugin\":\"freefall\",\"id\":\"t1\","
+        "{\"pv\":1,\"type\":\"plugin.ui.upsert\",\"plugin\":\"demo\",\"id\":\"t1\","
         "\"surface\":\"toast\",\"title\":\"Hi\",\"ttl_ms\":2000}",
         1000u, &toast_msg));
     CHECK_TRUE(store.ApplyMessage(toast_msg));

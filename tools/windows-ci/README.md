@@ -1,4 +1,4 @@
-# Windows smoke tests on Compute Engine
+# Windows smoke tests on Compute Engine Spot VMs
 
 From the repository root on macOS with Bash, CMake, MinGW-w64, jq, openssl,
 shasum and an authenticated gcloud CLI, run the following command. Supply the
@@ -16,7 +16,7 @@ project where only authorized operators can create instances, upload binaries
 and act as the reader. No service account keys or Mac credentials are required.
 
 The runner compiles the current checkout, uploads two executables, and starts a
-fresh Windows Server 2022 e2-standard-4 without an external IP. During first
+fresh Windows Server 2022 e2-standard-4 Spot VM without an external IP. During first
 boot a PowerShell script checks both SHA-256 hashes before running the viewer
 help command with both valid and invalid modes for predictive scroll and app switching. It also runs
 the Windows C++ suite, including D3D11 WARP device creation, pixel checks
@@ -28,7 +28,13 @@ SHA256SUMS, the generated startup script, poll.log and, when returned,
 result.json. A missing result or failed check exits nonzero. Run one build
 at a time per checkout. The runner removes the VM, boot disk and uploaded files
 on exit. A 15-minute Compute Engine deletion timer and a one-day object
-lifecycle rule cover interrupted runs. Check deletion warnings with
+lifecycle rule cover interrupted runs. Both the CPU and L4 runners use
+Spot provisioning with DELETE on preemption or time-limit termination; no
+automatic restart or standard/on-demand fallback is enabled. Spot capacity
+or preemption can prevent a complete result. A missing receipt is incomplete
+verification, not a demonstrated Windows test failure. Preserve the local
+artifacts and rerun on a fresh Spot VM with the same inputs when appropriate.
+Windows/vWS licensing, disks and traffic can still incur charges. Check deletion warnings with
 `gcloud compute instances list --project PROJECT_ID` and
 `gcloud storage ls --recursive gs://PROJECT_ID-builds`.
 
@@ -42,7 +48,8 @@ trigger starts billable instances.
 On an unlocked Mac with Xcode CLI tools, Python 3, and the dependencies above,
 run this from the repository root. The project needs one free global GPU,
 one Seoul L4, the IAP API, the mirror-iap firewall rule from setup.sh and
-permission to open IAP tunnels. The G2 Windows vWS instance incurs charges.
+permission to open IAP tunnels. The G2 Windows vWS Spot instance incurs charges; Spot GPU capacity and quota
+must be available.
 
 ```sh
 bash tools/windows-ci/live/run.sh PROJECT_ID
@@ -178,7 +185,7 @@ It does not isolate the contribution of each component.
 ### Live foreground Chrome and TextEdit windows
 
 On this Mac, run `bash tools/windows-ci/live/run.sh PROJECT_ID desktop` from
-the project root. This starts a billable private L4 Windows instance. Keep
+the project root. This starts a billable private L4 Windows Spot instance. Keep
 the Mac unlocked and leave the keyboard and mouse idle while the windows are
 switching. The launching application needs Screen Recording and Accessibility
 access. The mode expects Chrome, TextEdit and the existing Homebrew Git manual

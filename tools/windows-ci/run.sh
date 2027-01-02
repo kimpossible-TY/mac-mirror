@@ -30,6 +30,7 @@ gcloud storage cp "$viewer" "$core" "gs://$bucket/$name/"
 instances create "$name" --machine-type=e2-standard-4 --image-project=windows-cloud \
     --image-family=windows-2022 --subnet=mirror-ci --no-address --boot-disk-auto-delete \
     --service-account="mirror-reader@$p.iam.gserviceaccount.com" --scopes=storage-ro \
+    --provisioning-model=SPOT --maintenance-policy=TERMINATE \
     --max-run-duration=15m --instance-termination-action=DELETE --no-restart-on-failure \
     --metadata=enable-guest-attributes=TRUE,block-project-ssh-keys=TRUE \
     --metadata-from-file="sysprep-specialize-script-ps1=$out/start.ps1"
@@ -44,5 +45,5 @@ until (( SECONDS >= deadline )); do
         exit 0
     fi
 done
-echo "Timed out waiting for Windows tests" >&2
+echo "Incomplete Windows test: timed out waiting for a result (Spot reclaim is possible; check VM events)" >&2
 exit 1

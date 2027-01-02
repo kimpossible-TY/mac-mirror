@@ -17,7 +17,6 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HELPER_DIR = REPO_ROOT / "mac_mirror_helper"
-FREEFALL_PLUGIN_DIR = REPO_ROOT / "plugins" / "freefall"
 
 
 def _pick_free_port() -> int:
@@ -72,7 +71,7 @@ class LineReader:
         return None
 
 
-@unittest.skipUnless(sys.platform == "darwin", "macOS-only Swift PluginBroker & Freefall plugin tests")
+@unittest.skipUnless(sys.platform == "darwin", "macOS-only Swift PluginBroker tests")
 class TestPluginArchitecture(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -81,7 +80,6 @@ class TestPluginArchitecture(unittest.TestCase):
         cls._tmpdir = tempfile.TemporaryDirectory()
         cls.tmp = Path(cls._tmpdir.name)
         cls.helper_bin = cls.tmp / "mac-mirror-helper"
-        cls.freefall_bin = cls.tmp / "freefall-plugin"
 
         b1 = subprocess.run(
             ["bash", str(HELPER_DIR / "build.sh"), str(cls.helper_bin)],
@@ -92,16 +90,6 @@ class TestPluginArchitecture(unittest.TestCase):
         )
         assert b1.returncode == 0, f"helper build failed:\n{b1.stdout}\n{b1.stderr}"
         assert "warning:" not in b1.stderr, f"unexpected helper Swift warnings:\n{b1.stderr}"
-
-        b2 = subprocess.run(
-            ["bash", str(FREEFALL_PLUGIN_DIR / "build.sh"), str(cls.freefall_bin)],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-        assert b2.returncode == 0, f"freefall-plugin build failed:\n{b2.stdout}\n{b2.stderr}"
-        assert "warning:" not in b2.stderr, f"unexpected freefall-plugin Swift warnings:\n{b2.stderr}"
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -152,17 +140,6 @@ class TestPluginArchitecture(unittest.TestCase):
             proc.stdout.close()
         if proc.stderr is not None:
             proc.stderr.close()
-
-    def test_freefall_plugin_self_test(self) -> None:
-        res = subprocess.run(
-            [str(self.freefall_bin), "--self-test"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
-        self.assertIn("FreefallPluginSelfTest: PASSED", res.stdout)
 
     def test_cli_list_enable_disable_and_permissions(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -327,123 +304,17 @@ while True:
                 if sock_path.exists():
                     sock_path.unlink()
 
-    def test_freefall_plugin_e2e_mock_ax_bridge(self) -> None:
-        sock_path = Path(f"/tmp/mm-pb-ff-{os.getpid()}-{int(time.time())}.sock")
-        with tempfile.TemporaryDirectory() as td:
-            home = Path(td)
-            pdir = home / "plugins" / "freefall"
-            pdir.mkdir(parents=True)
-            shutil.copy2(self.freefall_bin, pdir / "freefall-plugin")
-            os.chmod(pdir / "freefall-plugin", 0o755)
-
-            scenario_file = home / "mock-state.json"
-            action_log = home / "actions.ndjson"
-            scenario_file.write_text(json.dumps({
-                "running": True,
-                "label": "Waiting for you",
-                "confirm": {
-                    "summary": "press cmd+q",
-                    "remaining_s": 60,
-                    "total_s": 60,
-                },
-                "action_log": str(action_log),
-            }), "utf-8")
-
-            manifest = json.loads((FREEFALL_PLUGIN_DIR / "manifest.json").read_text("utf-8"))
-            manifest["exec"] = ["./freefall-plugin", "--mock-scenario", str(scenario_file)]
-            (pdir / "manifest.json").write_text(json.dumps(manifest), "utf-8")
-
-            env = self._make_env(home, sock_path)
-            subprocess.run([str(self.helper_bin), "--plugin-enable", "freefall"], env=env, check=True, capture_output=True)
-
-            proc, port = self._start_helper(home, sock_path)
-            try:
-                with socket.create_connection(("127.0.0.1", port), timeout=2.0) as vsock:
-                    vsock.sendall(b'{"cmd":"plugin_hello","pv":1,"caps":["ui.card","ui.badge","ui.toast"]}\n')
-                    reader = LineReader(vsock)
-                    card = reader.recv_matching(
-                        lambda m: m.get("type") == "plugin.ui.upsert"
-                        and m.get("plugin") == "freefall"
-                        and m.get("surface") == "card",
-                        timeout_s=4.0,
-                    )
-                    self.assertIsNotNone(card, "expected Freefall confirm card")
-                    self.assertEqual(card.get("body"), "press cmd+q")
-                    cid = card["id"]
-
-                    # Send approve immediately; plugin must defer past 0.52s settle window!
-                    vsock.sendall((json.dumps({
-                        "cmd": "plugin_event",
-                        "pv": 1,
-                        "plugin": "freefall",
-                        "kind": "action",
-                        "surface_id": cid,
-                        "action_id": "approve",
-                    }) + "\n").encode())
-                    removed = reader.recv_matching(
-                        lambda m: m.get("type") == "plugin.ui.remove"
-                        and m.get("plugin") == "freefall"
-                        and m.get("id") == cid,
-                        timeout_s=4.0,
-                    )
-                    self.assertIsNotNone(removed, "expected confirm card removal after settled approve")
-
-                    records = [json.loads(ln) for ln in action_log.read_text("utf-8").splitlines() if ln.strip()]
-                    self.assertEqual(len(records), 1)
-                    self.assertEqual(records[0]["action"], "approve")
-                    self.assertEqual(records[0]["outcome"], "ok")
-                    self.assertGreaterEqual(records[0]["elapsed_s"], 0.49)
-
-                    # Now present a second confirm and cancel immediately
-                    scenario_file.write_text(json.dumps({
-                        "running": True,
-                        "label": "Waiting for you",
-                        "confirm": {
-                            "summary": "press cmd+w",
-                            "remaining_s": 55,
-                            "total_s": 60,
-                        },
-                        "action_log": str(action_log),
-                    }), "utf-8")
-                    card2 = reader.recv_matching(
-                        lambda m: m.get("type") == "plugin.ui.upsert"
-                        and m.get("plugin") == "freefall"
-                        and m.get("surface") == "card"
-                        and m.get("body") == "press cmd+w",
-                        timeout_s=4.0,
-                    )
-                    self.assertIsNotNone(card2, "expected second Freefall confirm card")
-                    cid2 = card2["id"]
-                    vsock.sendall((json.dumps({
-                        "cmd": "plugin_event",
-                        "pv": 1,
-                        "plugin": "freefall",
-                        "kind": "action",
-                        "surface_id": cid2,
-                        "action_id": "cancel",
-                    }) + "\n").encode())
-                    removed2 = reader.recv_matching(
-                        lambda m: m.get("type") == "plugin.ui.remove"
-                        and m.get("plugin") == "freefall"
-                        and m.get("id") == cid2,
-                        timeout_s=4.0,
-                    )
-                    self.assertIsNotNone(removed2, "expected second card removal after cancel")
-                    records2 = [json.loads(ln) for ln in action_log.read_text("utf-8").splitlines() if ln.strip()]
-                    self.assertEqual(len(records2), 2)
-                    self.assertEqual(records2[1]["action"], "cancel")
-                    self.assertEqual(records2[1]["outcome"], "ok")
-            finally:
-                self._stop_helper(proc)
-                if sock_path.exists():
-                    sock_path.unlink()
-
     def test_settings_plugins_tab_toggle_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
-            pdir = home / "plugins" / "freefall"
+            pdir = home / "plugins" / "demo"
             pdir.mkdir(parents=True)
-            shutil.copy2(FREEFALL_PLUGIN_DIR / "manifest.json", pdir / "manifest.json")
+            (pdir / "manifest.json").write_text(json.dumps({
+                "id": "demo", "name": "Demo", "version": "1.0.0",
+                "scope": "global", "match_bundles": ["*"],
+                "capabilities": ["input.profile"],
+                "input_profile": {"magic_typing": "off"},
+            }), "utf-8")
             driver = Path(td) / "main.swift"
             driver.write_text("""import AppKit
 func allViews(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(allViews) }
@@ -458,14 +329,19 @@ Task { @MainActor in
     }
     switches[0].performClick(nil)
     try? await Task.sleep(nanoseconds: 300_000_000)
-    exit(PluginStore.loadConfig().isEnabled("freefall") ? 0 : 4)
+    exit(PluginStore.loadConfig().isEnabled("demo") ? 0 : 4)
 }
 runLearningCommands()
 """, "utf-8")
             test_bin = Path(td) / "settings-plugins-test"
+            sdk_args = []
+            sdk_26 = Path("/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk")
+            macros_plugin = Path("/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib")
+            if sdk_26.is_dir() and not macros_plugin.exists():
+                sdk_args = ["-sdk", str(sdk_26)]
             build = subprocess.run(
                 [
-                    "swiftc", "-O",
+                    "swiftc", *sdk_args, "-O",
                     str(HELPER_DIR / "LearningStore.swift"),
                     str(HELPER_DIR / "PluginStore.swift"),
                     str(HELPER_DIR / "Settings.swift"),
@@ -488,7 +364,7 @@ runLearningCommands()
                 check=False,
             )
             self.assertEqual(run.returncode, 0, f"plugins UI toggle failed: {run.stdout}\n{run.stderr}")
-            self.assertTrue(json.loads((home / "plugins-config.json").read_text("utf-8"))["enabled"]["freefall"])
+            self.assertTrue(json.loads((home / "plugins-config.json").read_text("utf-8"))["enabled"]["demo"])
 
 
 if __name__ == "__main__":

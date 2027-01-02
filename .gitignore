@@ -1,7 +1,6 @@
 build/
 mac_mirror_viewer/build/
 mac_mirror_helper/mac-mirror-helper
-plugins/freefall/freefall-plugin
 __pycache__/
 *.pyc
 *.pyo
